@@ -26,6 +26,8 @@ def test_default_config_values() -> None:
     assert cfg.image_filter.mode == "white_text"
     assert cfg.image_filter.white_min_brightness == 205
     assert cfg.image_filter.white_max_saturation == 255
+    assert cfg.image_filter.black_max_brightness == 20
+    assert cfg.image_filter.black_max_saturation == 20
     assert cfg.image_filter.target_colors == [(255, 255, 255)]
     assert cfg.preview_layout == "vertical"
     assert cfg.hotkeys.capture_region == "Ctrl+Alt+S"
@@ -61,9 +63,11 @@ def test_save_and_load_roundtrip_with_multiple_colors(tmp_path: Path) -> None:
             interrupt_previous=False,
         ),
         image_filter=ImageFilterSettings(
-            mode="target_color",
+            mode="black_text",
             white_min_brightness=210,
             white_max_saturation=30,
+            black_max_brightness=65,
+            black_max_saturation=25,
             target_colors=colors,
             color_tolerance=60,
         ),
@@ -152,6 +156,8 @@ def test_normalization_clamps_out_of_range_values() -> None:
                 "mode": "unsupported_mode",
                 "white_min_brightness": 999,
                 "white_max_saturation": -10,
+                "black_max_brightness": 500,
+                "black_max_saturation": -20,
                 "target_colors": [[300, -5, 128]],
                 "color_tolerance": 400,
             },
@@ -167,6 +173,8 @@ def test_normalization_clamps_out_of_range_values() -> None:
     assert cfg.image_filter.mode == "white_text"
     assert cfg.image_filter.white_min_brightness == 255
     assert cfg.image_filter.white_max_saturation == 0
+    assert cfg.image_filter.black_max_brightness == 255
+    assert cfg.image_filter.black_max_saturation == 0
     assert cfg.image_filter.target_colors == [(255, 0, 128)]
     assert cfg.image_filter.color_tolerance == 255
     assert cfg.preview_layout == "vertical"

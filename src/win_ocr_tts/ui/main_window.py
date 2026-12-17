@@ -669,6 +669,7 @@ class MainWindow(QMainWindow):
         mode_row.addWidget(QLabel("濾鏡模式："))
         self._combo_filter_mode = QComboBox()
         self._combo_filter_mode.addItem("只保留白色文字（亮度＋低彩度過濾）", "white_text")
+        self._combo_filter_mode.addItem("只保留黑色文字（暗度＋低彩度過濾）", "black_text")
         self._combo_filter_mode.addItem("保留自訂顏色文字（最多 8 色＋吸色放大鏡）", "target_color")
         self._combo_filter_mode.addItem("關閉（原圖直接辨識）", "none")
         self._combo_filter_mode.currentIndexChanged.connect(
@@ -701,7 +702,29 @@ class MainWindow(QMainWindow):
         )
         self._filter_stack.addWidget(white_page)
 
-        # Page 1: target_color (up to 8 colors + magnifier eyedropper)
+        # Page 1: black_text
+        black_page = QWidget()
+        black_form = QFormLayout(black_page)
+        black_form.setContentsMargins(0, 4, 0, 0)
+
+        self._slider_black_brightness, self._lbl_black_brightness = self._make_slider(
+            0, 255, 20
+        )
+        self._slider_black_brightness.valueChanged.connect(self._on_filter_param_changed)
+        black_form.addRow(
+            "最大亮度 (過濾亮處)：",
+            self._wrap_slider(self._slider_black_brightness, self._lbl_black_brightness),
+        )
+
+        self._slider_black_sat, self._lbl_black_sat = self._make_slider(0, 255, 20)
+        self._slider_black_sat.valueChanged.connect(self._on_filter_param_changed)
+        black_form.addRow(
+            "最大彩度 (濾除彩色雜訊)：",
+            self._wrap_slider(self._slider_black_sat, self._lbl_black_sat),
+        )
+        self._filter_stack.addWidget(black_page)
+
+        # Page 2: target_color (up to 8 colors + magnifier eyedropper)
         color_page = QWidget()
         color_layout = QVBoxLayout(color_page)
         color_layout.setContentsMargins(0, 4, 0, 0)
@@ -743,7 +766,7 @@ class MainWindow(QMainWindow):
         color_layout.addLayout(tol_form)
         self._filter_stack.addWidget(color_page)
 
-        # Page 2: none
+        # Page 3: none
         none_page = QWidget()
         none_layout = QVBoxLayout(none_page)
         none_layout.setContentsMargins(0, 6, 0, 0)
@@ -1120,6 +1143,10 @@ class MainWindow(QMainWindow):
             self._lbl_white_brightness.setText(str(flt.white_min_brightness))
             self._slider_white_sat.setValue(flt.white_max_saturation)
             self._lbl_white_sat.setText(str(flt.white_max_saturation))
+            self._slider_black_brightness.setValue(flt.black_max_brightness)
+            self._lbl_black_brightness.setText(str(flt.black_max_brightness))
+            self._slider_black_sat.setValue(flt.black_max_saturation)
+            self._lbl_black_sat.setText(str(flt.black_max_saturation))
             self._slider_color_tol.setValue(flt.color_tolerance)
             self._lbl_color_tol.setText(str(flt.color_tolerance))
             self._rebuild_color_chips()
@@ -1332,7 +1359,7 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
 
     def _sync_filter_stack(self, mode: str) -> None:
-        page_map = {"white_text": 0, "target_color": 1, "none": 2}
+        page_map = {"white_text": 0, "black_text": 1, "target_color": 2, "none": 3}
         self._filter_stack.setCurrentIndex(page_map.get(mode, 0))
         if mode != "target_color" and self._btn_eyedropper.isChecked():
             self._btn_eyedropper.setChecked(False)
@@ -1352,10 +1379,14 @@ class MainWindow(QMainWindow):
         flt = self._config.image_filter
         flt.white_min_brightness = self._slider_white_brightness.value()
         flt.white_max_saturation = self._slider_white_sat.value()
+        flt.black_max_brightness = self._slider_black_brightness.value()
+        flt.black_max_saturation = self._slider_black_sat.value()
         flt.color_tolerance = self._slider_color_tol.value()
 
         self._lbl_white_brightness.setText(str(flt.white_min_brightness))
         self._lbl_white_sat.setText(str(flt.white_max_saturation))
+        self._lbl_black_brightness.setText(str(flt.black_max_brightness))
+        self._lbl_black_sat.setText(str(flt.black_max_saturation))
         self._lbl_color_tol.setText(str(flt.color_tolerance))
 
         self._refresh_filtered_preview()

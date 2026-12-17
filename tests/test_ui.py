@@ -65,12 +65,28 @@ def test_main_window_filters_multicolor_loupe_tabs_ctrl_tab_tray_pause_and_quit(
     )
 
     try:
-        # 1. Verify strictly the 3 requested filter modes exist
+        # 1. Verify strictly the 4 filter modes exist
         modes = [
             win._combo_filter_mode.itemData(i)
             for i in range(win._combo_filter_mode.count())
         ]
-        assert modes == ["white_text", "target_color", "none"]
+        assert modes == ["white_text", "black_text", "target_color", "none"]
+
+        # Switch to black_text mode and verify sliders update config
+        win._combo_filter_mode.setCurrentIndex(
+            win._combo_filter_mode.findData("black_text")
+        )
+        assert cfg.image_filter.mode == "black_text"
+        assert win._filter_stack.currentIndex() == 1
+        win._slider_black_brightness.setValue(65)
+        win._slider_black_sat.setValue(30)
+        assert cfg.image_filter.black_max_brightness == 65
+        assert cfg.image_filter.black_max_saturation == 30
+        assert win._lbl_black_brightness.text() == "65"
+        assert win._lbl_black_sat.text() == "30"
+        win._combo_filter_mode.setCurrentIndex(
+            win._combo_filter_mode.findData("white_text")
+        )
 
         # 2. Verify top-right red Quit button exists and is styled with quitBtn id
         assert win._btn_quit_app.text() == "關閉"

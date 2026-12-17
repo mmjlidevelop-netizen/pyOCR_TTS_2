@@ -9,7 +9,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
-VALID_FILTER_MODES = ("none", "white_text", "target_color")
+VALID_FILTER_MODES = ("none", "white_text", "black_text", "target_color")
 VALID_PREVIEW_LAYOUTS = ("horizontal", "vertical", "raw_only", "processed_only")
 VALID_TTS_ENGINES = ("edge", "winrt")
 DEFAULT_EDGE_VOICE_ID = "zh-CN-XiaoxiaoNeural"
@@ -110,6 +110,8 @@ class ImageFilterSettings:
     mode: str = "white_text"
     white_min_brightness: int = 205
     white_max_saturation: int = 255
+    black_max_brightness: int = 20
+    black_max_saturation: int = 20
     target_colors: list[tuple[int, int, int]] = field(
         default_factory=lambda: [(255, 255, 255)]
     )
@@ -138,6 +140,8 @@ class ImageFilterSettings:
             mode=mode,
             white_min_brightness=_clamp_int(self.white_min_brightness, 0, 255),
             white_max_saturation=_clamp_int(self.white_max_saturation, 0, 255),
+            black_max_brightness=_clamp_int(self.black_max_brightness, 0, 255),
+            black_max_saturation=_clamp_int(self.black_max_saturation, 0, 255),
             target_colors=cleaned_colors,
             color_tolerance=_clamp_int(self.color_tolerance, 0, 255),
         )
@@ -180,6 +184,12 @@ class ImageFilterSettings:
             ),
             white_max_saturation=_safe_int(
                 data.get("white_max_saturation"), defaults.white_max_saturation
+            ),
+            black_max_brightness=_safe_int(
+                data.get("black_max_brightness"), defaults.black_max_brightness
+            ),
+            black_max_saturation=_safe_int(
+                data.get("black_max_saturation"), defaults.black_max_saturation
             ),
             target_colors=parsed_colors,
             color_tolerance=_safe_int(

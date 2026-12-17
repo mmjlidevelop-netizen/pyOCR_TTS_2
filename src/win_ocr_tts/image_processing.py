@@ -16,6 +16,9 @@ def process_image(image: Image.Image, settings: ImageFilterSettings) -> Image.Im
     - ``"white_text"``: keep bright, low-saturation pixels (white/near-white text)
       and filter out colored noise/backgrounds. Outputs high-contrast black text on
       a pure white background for optimal Windows OCR accuracy.
+    - ``"black_text"``: keep dark, low-saturation pixels (black/near-black text)
+      and filter out bright or colored noise/backgrounds. Outputs high-contrast
+      black text on a pure white background for optimal Windows OCR accuracy.
     - ``"target_color"``: keep pixels within Euclidean RGB distance of ANY color
       in ``settings.target_colors`` (up to 8 colors) and filter out everything else,
       outputting black text on a pure white background.
@@ -34,6 +37,13 @@ def process_image(image: Image.Image, settings: ImageFilterSettings) -> Image.Im
         chroma = max_c - min_c
         text_mask = (min_c >= normalized.white_min_brightness) & (
             chroma <= normalized.white_max_saturation
+        )
+    elif normalized.mode == "black_text":
+        max_c = arr.max(axis=2)
+        min_c = arr.min(axis=2)
+        chroma = max_c - min_c
+        text_mask = (max_c <= normalized.black_max_brightness) & (
+            chroma <= normalized.black_max_saturation
         )
     elif normalized.mode == "target_color":
         text_mask = np.zeros(arr.shape[:2], dtype=bool)
