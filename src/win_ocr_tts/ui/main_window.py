@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from importlib import resources
 from pathlib import Path
 
 from PIL import Image
@@ -45,11 +46,17 @@ from PySide6.QtWidgets import (
     QStackedWidget,
     QTabBar,
     QTabWidget,
+    QToolTip,
     QVBoxLayout,
     QWidget,
 )
 
-from ..capture import capture_region, capture_virtual_screen
+from ..capture import (
+    capture_region,
+    capture_virtual_screen,
+    flush_dwm,
+    set_window_transitions_disabled,
+)
 from ..config import (
     DEFAULT_EDGE_VOICE_ID,
     MAX_TARGET_COLORS,
@@ -165,12 +172,23 @@ QComboBox, QLineEdit, QPlainTextEdit, QKeySequenceEdit, QSpinBox {
     color: #f8fafc;
 }
 QSpinBox {
-    padding: 2px 5px;
+    padding: 3px 6px;
+}
+QSpinBox QLineEdit {
+    border: none;
+    border-radius: 0px;
+    background: transparent;
+    padding: 0px;
+    margin: 0px;
 }
 QSpinBox:disabled {
     color: #64748b;
     background-color: #0f172a;
     border-color: #1e293b;
+}
+QSpinBox:disabled QLineEdit {
+    color: #64748b;
+    background: transparent;
 }
 QComboBox:focus, QLineEdit:focus, QPlainTextEdit:focus, QKeySequenceEdit:focus, QSpinBox:focus {
     border-color: #38bdf8;
@@ -547,6 +565,7 @@ class MainWindow(QMainWindow):
         self._raw_image: Image.Image | None = None
         self._processed_image: Image.Image | None = None
         self._active_overlay: RegionSelectorOverlay | None = None
+        self._overlay_pending = False
         self._restore_after_overlay = False
         self._tray_hint_shown = False
         self._force_quit = False
@@ -587,6 +606,7 @@ class MainWindow(QMainWindow):
         self._ctrl_tab_shortcut.activated.connect(self._toggle_single_preview_tab)
 
         self._load_config_into_ui()
+        self._load_default_test_image()
         self._connect_external_signals()
         self._apply_hotkeys(show_status=False)
         self.refresh_capabilities()
@@ -2189,34 +2209,50 @@ class MainWindow(QMainWindow):
             on_selected=self._on_default_region_selected,
         )
 
+    def _restore_after_overlay_if_needed(self) -> None:
+        if not self._restore_after_overlay:
+            return
+        self._restore_after_overlay = False
+        self.setWindowOpacity(1.0)
+        self.show()
+        hwnd = int(self.winId())
+        QTimer.singleShot(0, lambda: set_window_transitions_disabled(hwnd, False))
+
     def _launch_overlay(
         self,
         banner_text: str,
         hide_main_window: bool,
         on_selected,
     ) -> None:
-        if self._active_overlay is not None:
+        if self._active_overlay is not None or self._overlay_pending:
             return
         if self._btn_eyedropper.isChecked():
             self._btn_eyedropper.setChecked(False)
 
+        QToolTip.hideText()
         self._restore_after_overlay = False
         if hide_main_window and self.isVisible():
+            self._overlay_pending = True
             self._restore_after_overlay = True
+            set_window_transitions_disabled(int(self.winId()), True)
+            self.setWindowOpacity(0.0)
             self.hide()
+            QApplication.processEvents()
             QTimer.singleShot(
-                150, lambda: self._open_overlay_now(banner_text, on_selected)
+                200, lambda: self._open_overlay_now(banner_text, on_selected)
             )
         else:
             self._open_overlay_now(banner_text, on_selected)
 
     def _open_overlay_now(self, banner_text: str, on_selected) -> None:
+        self._overlay_pending = False
+        if self._restore_after_overlay:
+            QApplication.processEvents()
+            flush_dwm(2)
         try:
             frozen_img, virtual_region = capture_virtual_screen()
         except Exception as exc:
-            if self._restore_after_overlay:
-                self.show()
-                self._restore_after_overlay = False
+            self._restore_after_overlay_if_needed()
             self._on_worker_error(f"螢幕擷取失敗: {exc}")
             return
 
@@ -2229,16 +2265,12 @@ class MainWindow(QMainWindow):
 
         def _handle_selected(region: CaptureRegion, cropped: Image.Image) -> None:
             self._active_overlay = None
-            if self._restore_after_overlay:
-                self.show()
-                self._restore_after_overlay = False
+            self._restore_after_overlay_if_needed()
             on_selected(region, cropped)
 
         def _handle_canceled() -> None:
             self._active_overlay = None
-            if self._restore_after_overlay:
-                self.show()
-                self._restore_after_overlay = False
+            self._restore_after_overlay_if_needed()
             self.statusBar().showMessage("已取消框選")
 
         overlay.region_selected.connect(_handle_selected)
@@ -2280,6 +2312,21 @@ class MainWindow(QMainWindow):
             return
 
         self._set_captured_image(img, run_ocr=True, speak_after=True)
+
+    def _load_default_test_image(self) -> None:
+        """Load the built-in color-space calibration chart on startup for filter tuning."""
+        try:
+            asset = resources.files("win_ocr_tts").joinpath(
+                "assets", "color_filter_test.webp"
+            )
+            with resources.as_file(asset) as img_path:
+                if not img_path.is_file():
+                    return
+                with Image.open(img_path) as img:
+                    loaded = img.convert("RGB")
+        except Exception:
+            return
+        self._set_captured_image(loaded, run_ocr=False, speak_after=False)
 
     def _set_captured_image(
         self, image: Image.Image, run_ocr: bool, speak_after: bool

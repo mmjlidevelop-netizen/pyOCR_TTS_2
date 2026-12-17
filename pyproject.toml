@@ -42,6 +42,9 @@ win-ocr-tts = "win_ocr_tts.app:main"
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.package-data]
+win_ocr_tts = ["assets/*.webp"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]

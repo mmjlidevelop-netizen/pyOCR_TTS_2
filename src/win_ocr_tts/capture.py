@@ -15,6 +15,36 @@ class _POINT(ctypes.Structure):
     _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
 
 
+_DWMWA_TRANSITIONS_FORCEDISABLED = 3
+
+
+def set_window_transitions_disabled(hwnd: int, disabled: bool) -> None:
+    """Disable or re-enable Windows DWM show/hide transition animations for a window."""
+    if sys.platform != "win32" or not hwnd:
+        return
+    try:
+        val = ctypes.c_int(1 if disabled else 0)
+        ctypes.windll.dwmapi.DwmSetWindowAttribute(
+            ctypes.c_void_p(int(hwnd)),
+            ctypes.c_uint(_DWMWA_TRANSITIONS_FORCEDISABLED),
+            ctypes.byref(val),
+            ctypes.c_uint(ctypes.sizeof(val)),
+        )
+    except Exception:
+        pass
+
+
+def flush_dwm(frames: int = 2) -> None:
+    """Wait for Windows DWM to finish compositing pending window visibility changes."""
+    if sys.platform != "win32":
+        return
+    try:
+        for _ in range(max(1, int(frames))):
+            ctypes.windll.dwmapi.DwmFlush()
+    except Exception:
+        pass
+
+
 def get_physical_cursor_pos() -> tuple[int, int] | None:
     """Return physical screen cursor coordinates via Win32 GetCursorPos.
 

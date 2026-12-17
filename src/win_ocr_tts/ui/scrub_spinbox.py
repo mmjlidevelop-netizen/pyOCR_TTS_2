@@ -4,9 +4,9 @@ from __future__ import annotations
 
 from typing import Callable
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QEvent, Qt
 from PySide6.QtGui import QMouseEvent, QWheelEvent
-from PySide6.QtWidgets import QLabel, QSpinBox, QWidget
+from PySide6.QtWidgets import QAbstractSpinBox, QLabel, QSpinBox, QWidget
 
 
 class ScrubSpinBox(QSpinBox):
@@ -24,18 +24,34 @@ class ScrubSpinBox(QSpinBox):
     ) -> None:
         super().__init__(parent)
         self._fast_step = max(1, int(fast_step))
+        self.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
         self.setRange(int(minimum), int(maximum))
         self.setValue(int(value))
         if suffix:
             self.setSuffix(suffix)
-        self.setAlignment(Qt.AlignmentFlag.AlignRight)
+        self.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.setKeyboardTracking(True)
         self.setAccelerated(True)
-        self.setFixedWidth(68 if suffix else 60)
+        self._update_compact_width()
         self.setToolTip(
             "可直接輸入數值、按上下鍵，或滑鼠滾輪微調（按住 Shift 每次 ±"
             f"{self._fast_step}）"
         )
+
+    def _update_compact_width(self) -> None:
+        max_digits = max(len(str(self.minimum())), len(str(self.maximum())))
+        sample = ("8" * max_digits) + self.suffix()
+        text_w = self.fontMetrics().horizontalAdvance(sample)
+        self.setFixedWidth(max(56, text_w + 26))
+
+    def changeEvent(self, event: QEvent) -> None:
+        super().changeEvent(event)
+        if event.type() in (
+            QEvent.Type.FontChange,
+            QEvent.Type.StyleChange,
+            QEvent.Type.Polish,
+        ):
+            self._update_compact_width()
 
     def wheelEvent(self, event: QWheelEvent) -> None:
         if not self.isEnabled():

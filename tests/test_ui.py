@@ -65,6 +65,14 @@ def test_main_window_filters_multicolor_loupe_tabs_ctrl_tab_tray_pause_and_quit(
     )
 
     try:
+        # 0. Verify built-in color filter test image is loaded by default without triggering OCR/TTS
+        assert win._raw_image is not None
+        assert win._processed_image is not None
+        assert win._raw_image.size == win._processed_image.size
+        assert win._preview_raw._pixmap is not None
+        assert win._preview_processed._pixmap is not None
+        assert not tts_records
+
         # 1. Verify strictly the 5 filter modes exist
         modes = [
             win._combo_filter_mode.itemData(i)
@@ -417,6 +425,88 @@ def test_edge_tts_engine_switch_voice_browser_pause_and_save_mp3(
         assert mp3_out.exists()
         assert mp3_out.read_bytes().startswith(b"MP3[")
         assert win._btn_save_mp3.isEnabled()
+    finally:
+        win._force_quit = True
+        win.close()
+        hotkey_mgr.cleanup()
+        worker.shutdown()
+
+
+def test_launch_overlay_hides_and_restores_window_cleanly(
+    qapp: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import time
+
+    import win_ocr_tts.ui.main_window as mw_mod
+
+    events: list[str] = []
+
+    def fake_set_transitions(hwnd: int, disabled: bool) -> None:
+        events.append(f"transitions:{disabled}")
+
+    def fake_flush_dwm(frames: int = 2) -> None:
+        events.append(f"flush:{frames}")
+
+    def fake_capture() -> tuple[Image.Image, CaptureRegion]:
+        events.append(f"capture:visible={win.isVisible()}:opacity={win.windowOpacity()}")
+        return Image.new("RGB", (64, 64), (10, 20, 30)), CaptureRegion(0, 0, 64, 64)
+
+    monkeypatch.setattr(mw_mod, "set_window_transitions_disabled", fake_set_transitions)
+    monkeypatch.setattr(mw_mod, "flush_dwm", fake_flush_dwm)
+    monkeypatch.setattr(mw_mod, "capture_virtual_screen", fake_capture)
+
+    worker = WinRTWorker(
+        ocr_modules=_make_mock_ocr_modules(["測試"]),
+        tts_modules=_make_mock_tts_modules({}),
+    )
+    worker.start()
+    cfg = AppConfig()
+    hotkey_mgr = GlobalHotkeyManager(qapp)
+    tray = TrayController(create_app_icon(), qapp)
+    win = MainWindow(
+        config=cfg,
+        worker=worker,
+        hotkey_manager=hotkey_mgr,
+        tray=tray,
+        config_path=tmp_path / "config.json",
+    )
+
+    try:
+        win.show()
+        qapp.processEvents()
+        assert win.isVisible()
+
+        win.start_interactive_capture(hide_main_window=True)
+        assert not win.isVisible()
+        assert win.windowOpacity() == 0.0
+        assert win._overlay_pending is True
+        assert events == ["transitions:True"]
+
+        # Duplicate click during hide delay is ignored
+        win.start_interactive_capture(hide_main_window=True)
+        assert events == ["transitions:True"]
+
+        for _ in range(50):
+            qapp.processEvents()
+            if win._active_overlay is not None:
+                break
+            time.sleep(0.02)
+
+        assert win._active_overlay is not None
+        assert win._overlay_pending is False
+        assert events == [
+            "transitions:True",
+            "flush:2",
+            "capture:visible=False:opacity=0.0",
+        ]
+
+        win._active_overlay._cancel()
+        for _ in range(10):
+            qapp.processEvents()
+        assert win._active_overlay is None
+        assert win.isVisible()
+        assert win.windowOpacity() == 1.0
+        assert events[-1] == "transitions:False"
     finally:
         win._force_quit = True
         win.close()
