@@ -12,8 +12,8 @@ from PIL import Image
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QEvent, QPoint, Qt
-from PySide6.QtGui import QKeyEvent
+from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
+from PySide6.QtGui import QKeyEvent, QWheelEvent
 from PySide6.QtWidgets import QApplication
 
 from tests.test_edge_tts import (
@@ -65,12 +65,18 @@ def test_main_window_filters_multicolor_loupe_tabs_ctrl_tab_tray_pause_and_quit(
     )
 
     try:
-        # 1. Verify strictly the 4 filter modes exist
+        # 1. Verify strictly the 5 filter modes exist
         modes = [
             win._combo_filter_mode.itemData(i)
             for i in range(win._combo_filter_mode.count())
         ]
-        assert modes == ["white_text", "black_text", "target_color", "none"]
+        assert modes == [
+            "white_text",
+            "black_text",
+            "target_color",
+            "target_color_hsv",
+            "none",
+        ]
 
         # Switch to black_text mode and verify sliders update config
         win._combo_filter_mode.setCurrentIndex(
@@ -212,6 +218,60 @@ def test_main_window_filters_multicolor_loupe_tabs_ctrl_tab_tray_pause_and_quit(
             assert win.add_target_color(i * 30, 100, 200) is True
         assert len(win._config.image_filter.target_colors) == MAX_TARGET_COLORS
         assert win.add_target_color(10, 20, 30) is False
+
+        # 7b. Verify shared color list & per-color RGB/HSV ScrubSpinBox independence
+        win.select_target_color(0)
+        assert win._color_param_stack.currentIndex() == 0
+        win._spin_rgb_tol.setValue(72)
+        win._spin_rgb_min_b.setValue(180)
+        win._spin_rgb_max_b.setValue(120)  # lowering max below min pulls min down
+        assert win._spin_rgb_min_b.value() == 120
+        assert win._config.image_filter.color_rules[0].rgb_tolerance == 72
+        assert win._config.image_filter.color_rules[0].rgb_min_brightness == 120
+        assert win._config.image_filter.color_rules[0].rgb_max_brightness == 120
+        # Color 1 remains untouched
+        assert win._config.image_filter.color_rules[1].rgb_tolerance == 45
+
+        # Switch to HSV mode: exact same 8 colors are shared, sub-stack switches to HSV
+        win._combo_filter_mode.setCurrentIndex(
+            win._combo_filter_mode.findData("target_color_hsv")
+        )
+        assert cfg.image_filter.mode == "target_color_hsv"
+        assert win._filter_stack.currentIndex() == 2
+        assert win._color_param_stack.currentIndex() == 1
+        assert len(win._config.image_filter.color_rules) == MAX_TARGET_COLORS
+
+        win.select_target_color(1)
+        win._spin_hsv_hue.setValue(25)
+        win._spin_hsv_min_s.setValue(40)
+        win._spin_hsv_max_s.setValue(95)
+        win._spin_hsv_min_v.setValue(35)
+        win._spin_hsv_max_v.setValue(90)
+        rule1 = win._config.image_filter.color_rules[1]
+        assert rule1.hsv_hue_tolerance == 25
+        assert rule1.hsv_min_saturation == 40
+        assert rule1.hsv_max_saturation == 95
+        assert rule1.hsv_min_value == 35
+        assert rule1.hsv_max_value == 90
+
+        # Test Shift+wheel acceleration on ScrubSpinBox (+10)
+        wheel_ev = QWheelEvent(
+            QPointF(5, 5),
+            QPointF(5, 5),
+            QPoint(0, 0),
+            QPoint(0, 120),
+            Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.ShiftModifier,
+            Qt.ScrollPhase.NoScrollPhase,
+            False,
+        )
+        win._spin_hsv_hue.wheelEvent(wheel_ev)
+        assert win._spin_hsv_hue.value() == 35
+        assert win._config.image_filter.color_rules[1].hsv_hue_tolerance == 35
+
+        # Reset HSV smart defaults on selected color 1
+        win._reset_selected_color_rule()
+        assert win._config.image_filter.color_rules[1].hsv_hue_tolerance == 18
 
         # 8. Tray Pause & Resume hotkeys actions
         assert tray._act_pause_hotkeys.isEnabled()

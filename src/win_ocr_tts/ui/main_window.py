@@ -56,8 +56,12 @@ from ..config import (
     AppConfig,
     CaptureRegion,
     HotkeySettings,
+    TargetColorRule,
     get_default_config_path,
     load_config_strict,
+    rgb_chroma_int,
+    rgb_luma_int,
+    rgb_to_hsv_int,
     save_config,
 )
 from ..edge_voices import EdgeVoiceEntry, load_edge_voices
@@ -67,6 +71,7 @@ from ..ocr import OcrLanguageInfo, OcrResult
 from ..tts import VoiceInfo
 from ..worker import WinRTWorker
 from .overlay import RegionSelectorOverlay, pil_to_qpixmap
+from .scrub_spinbox import ScrubLabel, ScrubSpinBox
 from .tray import TrayController
 from .voice_browser_dialog import EdgeVoiceBrowserDialog
 
@@ -152,15 +157,28 @@ QPushButton#chipDelBtn:hover {
     border-color: #ef4444;
     color: #ffffff;
 }
-QComboBox, QLineEdit, QPlainTextEdit, QKeySequenceEdit {
+QComboBox, QLineEdit, QPlainTextEdit, QKeySequenceEdit, QSpinBox {
     background-color: #1e293b;
     border: 1px solid #334155;
     border-radius: 6px;
     padding: 5px 8px;
     color: #f8fafc;
 }
-QComboBox:focus, QLineEdit:focus, QPlainTextEdit:focus, QKeySequenceEdit:focus {
+QSpinBox {
+    padding: 2px 5px;
+}
+QSpinBox:disabled {
+    color: #64748b;
+    background-color: #0f172a;
+    border-color: #1e293b;
+}
+QComboBox:focus, QLineEdit:focus, QPlainTextEdit:focus, QKeySequenceEdit:focus, QSpinBox:focus {
     border-color: #38bdf8;
+}
+QFrame#colorParamCard {
+    background-color: #111c30;
+    border: 1px solid #334155;
+    border-radius: 6px;
 }
 QTabWidget::pane {
     border: 1px solid #334155;
@@ -534,6 +552,7 @@ class MainWindow(QMainWindow):
         self._force_quit = False
         self._updating_ui = False
         self._eyedropper_replace_index: int | None = None
+        self._selected_color_index: int = 0
 
         self._winrt_voices: list[VoiceInfo] = []
         self._edge_voices, _edge_warn = load_edge_voices(self._config_dir)
@@ -670,7 +689,12 @@ class MainWindow(QMainWindow):
         self._combo_filter_mode = QComboBox()
         self._combo_filter_mode.addItem("只保留白色文字（亮度＋低彩度過濾）", "white_text")
         self._combo_filter_mode.addItem("只保留黑色文字（暗度＋低彩度過濾）", "black_text")
-        self._combo_filter_mode.addItem("保留自訂顏色文字（最多 8 色＋吸色放大鏡）", "target_color")
+        self._combo_filter_mode.addItem(
+            "保留自訂顏色文字 RGB（最多 8 色＋每色微調）", "target_color"
+        )
+        self._combo_filter_mode.addItem(
+            "保留自訂顏色文字 HSV（最多 8 色＋每色微調）", "target_color_hsv"
+        )
         self._combo_filter_mode.addItem("關閉（原圖直接辨識）", "none")
         self._combo_filter_mode.currentIndexChanged.connect(
             self._on_filter_mode_changed
@@ -724,7 +748,8 @@ class MainWindow(QMainWindow):
         )
         self._filter_stack.addWidget(black_page)
 
-        # Page 2: target_color (up to 8 colors + magnifier eyedropper)
+        # Page 2: Shared custom color list (up to 8 colors + magnifier eyedropper)
+        # Used by both target_color (RGB) and target_color_hsv (HSV) modes.
         color_page = QWidget()
         color_layout = QVBoxLayout(color_page)
         color_layout.setContentsMargins(0, 4, 0, 0)
@@ -755,15 +780,221 @@ class MainWindow(QMainWindow):
         self._color_grid.setSpacing(6)
         color_layout.addWidget(self._color_chips_widget)
 
-        tol_form = QFormLayout()
-        tol_form.setContentsMargins(0, 2, 0, 0)
-        self._slider_color_tol, self._lbl_color_tol = self._make_slider(0, 255, 45)
-        self._slider_color_tol.valueChanged.connect(self._on_filter_param_changed)
-        tol_form.addRow(
-            "色彩容差：",
-            self._wrap_slider(self._slider_color_tol, self._lbl_color_tol),
+        # Compact per-color parameter editor card (ScrubSpinBox + ScrubLabel)
+        param_card = QFrame()
+        param_card.setObjectName("colorParamCard")
+        param_card_layout = QVBoxLayout(param_card)
+        param_card_layout.setContentsMargins(8, 6, 8, 6)
+        param_card_layout.setSpacing(5)
+
+        sel_header = QHBoxLayout()
+        sel_header.setSpacing(6)
+        self._lbl_selected_swatch = QLabel()
+        self._lbl_selected_swatch.setFixedSize(16, 16)
+        self._lbl_selected_swatch.setStyleSheet(
+            "background-color: #ffffff; border: 1px solid #94a3b8; border-radius: 3px;"
         )
-        color_layout.addLayout(tol_form)
+        sel_header.addWidget(self._lbl_selected_swatch)
+
+        self._lbl_selected_info = QLabel("選中顏色 #1")
+        self._lbl_selected_info.setStyleSheet(
+            "border: none; background: transparent; font-size: 12px; color: #e2e8f0;"
+        )
+        sel_header.addWidget(self._lbl_selected_info, stretch=1)
+
+        self._btn_reset_color_rule = QPushButton("重設此色")
+        self._btn_reset_color_rule.setStyleSheet("padding: 2px 8px; font-size: 11px;")
+        self._btn_reset_color_rule.setToolTip("將目前選中顏色的參數還原為預設值")
+        self._btn_reset_color_rule.clicked.connect(self._reset_selected_color_rule)
+        sel_header.addWidget(self._btn_reset_color_rule)
+        param_card_layout.addLayout(sel_header)
+
+        self._color_param_stack = QStackedWidget()
+        self._color_param_stack.setStyleSheet("background: transparent;")
+
+        # Sub-page 0: RGB per-color parameters
+        rgb_param_page = QWidget()
+        rgb_param_layout = QVBoxLayout(rgb_param_page)
+        rgb_param_layout.setContentsMargins(0, 0, 0, 0)
+        rgb_param_layout.setSpacing(4)
+
+        self._spin_rgb_tol = ScrubSpinBox(0, 255, 45, fast_step=10)
+        self._spin_rgb_min_b = ScrubSpinBox(0, 255, 0, fast_step=10)
+        self._spin_rgb_max_b = ScrubSpinBox(0, 255, 255, fast_step=10)
+        self._spin_rgb_min_s = ScrubSpinBox(0, 255, 0, fast_step=10)
+        self._spin_rgb_max_s = ScrubSpinBox(0, 255, 255, fast_step=10)
+
+        self._spin_rgb_tol.valueChanged.connect(
+            lambda _v: self._on_rgb_rule_param_changed("tol")
+        )
+        self._spin_rgb_min_b.valueChanged.connect(
+            lambda _v: self._on_rgb_rule_param_changed("min_b")
+        )
+        self._spin_rgb_max_b.valueChanged.connect(
+            lambda _v: self._on_rgb_rule_param_changed("max_b")
+        )
+        self._spin_rgb_min_s.valueChanged.connect(
+            lambda _v: self._on_rgb_rule_param_changed("min_s")
+        )
+        self._spin_rgb_max_s.valueChanged.connect(
+            lambda _v: self._on_rgb_rule_param_changed("max_s")
+        )
+
+        rgb_row1 = QHBoxLayout()
+        rgb_row1.setSpacing(6)
+        rgb_row1.addWidget(
+            ScrubLabel(
+                "色彩容差",
+                self._spin_rgb_tol,
+                on_double_click=lambda: self._spin_rgb_tol.setValue(45),
+            )
+        )
+        rgb_row1.addWidget(self._spin_rgb_tol)
+        rgb_hint = QLabel("提示：點擊色票切換編輯，可輸入、滾輪(Shift×10)或拖曳標籤微調")
+        rgb_hint.setObjectName("hintLabel")
+        rgb_hint.setStyleSheet(
+            "border: none; background: transparent; color: #94a3b8; font-size: 11px;"
+        )
+        rgb_row1.addWidget(rgb_hint, stretch=1)
+        rgb_param_layout.addLayout(rgb_row1)
+
+        rgb_row2 = QHBoxLayout()
+        rgb_row2.setSpacing(4)
+        rgb_row2.addWidget(
+            ScrubLabel(
+                "亮度最小",
+                self._spin_rgb_min_b,
+                on_double_click=lambda: self._spin_rgb_min_b.setValue(0),
+            )
+        )
+        rgb_row2.addWidget(self._spin_rgb_min_b)
+        rgb_tilde_b = QLabel("~")
+        rgb_tilde_b.setStyleSheet("border: none; background: transparent; color: #94a3b8;")
+        rgb_row2.addWidget(rgb_tilde_b)
+        rgb_row2.addWidget(
+            ScrubLabel(
+                "最大",
+                self._spin_rgb_max_b,
+                on_double_click=lambda: self._spin_rgb_max_b.setValue(255),
+            )
+        )
+        rgb_row2.addWidget(self._spin_rgb_max_b)
+        rgb_row2.addSpacing(12)
+        rgb_row2.addWidget(
+            ScrubLabel(
+                "彩度最小",
+                self._spin_rgb_min_s,
+                on_double_click=lambda: self._spin_rgb_min_s.setValue(0),
+            )
+        )
+        rgb_row2.addWidget(self._spin_rgb_min_s)
+        rgb_tilde_s = QLabel("~")
+        rgb_tilde_s.setStyleSheet("border: none; background: transparent; color: #94a3b8;")
+        rgb_row2.addWidget(rgb_tilde_s)
+        rgb_row2.addWidget(
+            ScrubLabel(
+                "最大",
+                self._spin_rgb_max_s,
+                on_double_click=lambda: self._spin_rgb_max_s.setValue(255),
+            )
+        )
+        rgb_row2.addWidget(self._spin_rgb_max_s)
+        rgb_row2.addStretch(1)
+        rgb_param_layout.addLayout(rgb_row2)
+        self._color_param_stack.addWidget(rgb_param_page)
+
+        # Sub-page 1: HSV per-color parameters
+        hsv_param_page = QWidget()
+        hsv_param_layout = QVBoxLayout(hsv_param_page)
+        hsv_param_layout.setContentsMargins(0, 0, 0, 0)
+        hsv_param_layout.setSpacing(4)
+
+        self._spin_hsv_hue = ScrubSpinBox(0, 180, 18, suffix="°", fast_step=10)
+        self._spin_hsv_min_s = ScrubSpinBox(0, 100, 0, suffix="%", fast_step=5)
+        self._spin_hsv_max_s = ScrubSpinBox(0, 100, 100, suffix="%", fast_step=5)
+        self._spin_hsv_min_v = ScrubSpinBox(0, 100, 0, suffix="%", fast_step=5)
+        self._spin_hsv_max_v = ScrubSpinBox(0, 100, 100, suffix="%", fast_step=5)
+
+        self._spin_hsv_hue.valueChanged.connect(
+            lambda _v: self._on_hsv_rule_param_changed("hue")
+        )
+        self._spin_hsv_min_s.valueChanged.connect(
+            lambda _v: self._on_hsv_rule_param_changed("min_s")
+        )
+        self._spin_hsv_max_s.valueChanged.connect(
+            lambda _v: self._on_hsv_rule_param_changed("max_s")
+        )
+        self._spin_hsv_min_v.valueChanged.connect(
+            lambda _v: self._on_hsv_rule_param_changed("min_v")
+        )
+        self._spin_hsv_max_v.valueChanged.connect(
+            lambda _v: self._on_hsv_rule_param_changed("max_v")
+        )
+
+        hsv_row1 = QHBoxLayout()
+        hsv_row1.setSpacing(6)
+        hsv_row1.addWidget(
+            ScrubLabel(
+                "色相容差 ±",
+                self._spin_hsv_hue,
+                on_double_click=self._reset_selected_color_rule,
+            )
+        )
+        hsv_row1.addWidget(self._spin_hsv_hue)
+        self._lbl_hsv_hue_hint = QLabel("環狀比對色相（180° = 不限色相，適用黑白灰）")
+        self._lbl_hsv_hue_hint.setStyleSheet(
+            "border: none; background: transparent; color: #94a3b8; font-size: 11px;"
+        )
+        hsv_row1.addWidget(self._lbl_hsv_hue_hint, stretch=1)
+        hsv_param_layout.addLayout(hsv_row1)
+
+        hsv_row2 = QHBoxLayout()
+        hsv_row2.setSpacing(4)
+        hsv_row2.addWidget(
+            ScrubLabel(
+                "飽和最小",
+                self._spin_hsv_min_s,
+                on_double_click=lambda: self._spin_hsv_min_s.setValue(0),
+            )
+        )
+        hsv_row2.addWidget(self._spin_hsv_min_s)
+        hsv_tilde_s = QLabel("~")
+        hsv_tilde_s.setStyleSheet("border: none; background: transparent; color: #94a3b8;")
+        hsv_row2.addWidget(hsv_tilde_s)
+        hsv_row2.addWidget(
+            ScrubLabel(
+                "最大",
+                self._spin_hsv_max_s,
+                on_double_click=lambda: self._spin_hsv_max_s.setValue(100),
+            )
+        )
+        hsv_row2.addWidget(self._spin_hsv_max_s)
+        hsv_row2.addSpacing(12)
+        hsv_row2.addWidget(
+            ScrubLabel(
+                "明度最小",
+                self._spin_hsv_min_v,
+                on_double_click=lambda: self._spin_hsv_min_v.setValue(0),
+            )
+        )
+        hsv_row2.addWidget(self._spin_hsv_min_v)
+        hsv_tilde_v = QLabel("~")
+        hsv_tilde_v.setStyleSheet("border: none; background: transparent; color: #94a3b8;")
+        hsv_row2.addWidget(hsv_tilde_v)
+        hsv_row2.addWidget(
+            ScrubLabel(
+                "最大",
+                self._spin_hsv_max_v,
+                on_double_click=lambda: self._spin_hsv_max_v.setValue(100),
+            )
+        )
+        hsv_row2.addWidget(self._spin_hsv_max_v)
+        hsv_row2.addStretch(1)
+        hsv_param_layout.addLayout(hsv_row2)
+        self._color_param_stack.addWidget(hsv_param_page)
+
+        param_card_layout.addWidget(self._color_param_stack)
+        color_layout.addWidget(param_card)
         self._filter_stack.addWidget(color_page)
 
         # Page 3: none
@@ -1147,9 +1378,13 @@ class MainWindow(QMainWindow):
             self._lbl_black_brightness.setText(str(flt.black_max_brightness))
             self._slider_black_sat.setValue(flt.black_max_saturation)
             self._lbl_black_sat.setText(str(flt.black_max_saturation))
-            self._slider_color_tol.setValue(flt.color_tolerance)
-            self._lbl_color_tol.setText(str(flt.color_tolerance))
+            self._selected_color_index = (
+                min(self._selected_color_index, len(flt.color_rules) - 1)
+                if flt.color_rules
+                else 0
+            )
             self._rebuild_color_chips()
+            self._sync_selected_color_editor()
 
             self._set_preview_layout_tab(self._config.preview_layout, apply=True)
 
@@ -1359,9 +1594,21 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
 
     def _sync_filter_stack(self, mode: str) -> None:
-        page_map = {"white_text": 0, "black_text": 1, "target_color": 2, "none": 3}
+        page_map = {
+            "white_text": 0,
+            "black_text": 1,
+            "target_color": 2,
+            "target_color_hsv": 2,
+            "none": 3,
+        }
         self._filter_stack.setCurrentIndex(page_map.get(mode, 0))
-        if mode != "target_color" and self._btn_eyedropper.isChecked():
+        if mode == "target_color":
+            self._color_param_stack.setCurrentIndex(0)
+            self._sync_selected_color_editor()
+        elif mode == "target_color_hsv":
+            self._color_param_stack.setCurrentIndex(1)
+            self._sync_selected_color_editor()
+        if mode not in ("target_color", "target_color_hsv") and self._btn_eyedropper.isChecked():
             self._btn_eyedropper.setChecked(False)
 
     def _on_filter_mode_changed(self) -> None:
@@ -1381,32 +1628,218 @@ class MainWindow(QMainWindow):
         flt.white_max_saturation = self._slider_white_sat.value()
         flt.black_max_brightness = self._slider_black_brightness.value()
         flt.black_max_saturation = self._slider_black_sat.value()
-        flt.color_tolerance = self._slider_color_tol.value()
 
         self._lbl_white_brightness.setText(str(flt.white_min_brightness))
         self._lbl_white_sat.setText(str(flt.white_max_saturation))
         self._lbl_black_brightness.setText(str(flt.black_max_brightness))
         self._lbl_black_sat.setText(str(flt.black_max_saturation))
-        self._lbl_color_tol.setText(str(flt.color_tolerance))
 
         self._refresh_filtered_preview()
         self._schedule_save_config()
 
+    def _get_selected_color_rule(self) -> TargetColorRule | None:
+        rules = self._config.image_filter.color_rules
+        if not rules:
+            return None
+        if not (0 <= self._selected_color_index < len(rules)):
+            self._selected_color_index = 0
+        return rules[self._selected_color_index]
+
+    def select_target_color(self, index: int) -> None:
+        """Select a color chip by index to inspect/tune its RGB & HSV parameters."""
+        rules = self._config.image_filter.color_rules
+        if not (0 <= index < len(rules)):
+            return
+        self._selected_color_index = index
+        self._rebuild_color_chips()
+        self._sync_selected_color_editor()
+
+    def _sync_selected_color_editor(self) -> None:
+        rule = self._get_selected_color_rule()
+        is_hsv = self._config.image_filter.mode == "target_color_hsv"
+        self._btn_reset_color_rule.setText("智慧重設" if is_hsv else "重設此色")
+
+        all_spins = (
+            self._spin_rgb_tol,
+            self._spin_rgb_min_b,
+            self._spin_rgb_max_b,
+            self._spin_rgb_min_s,
+            self._spin_rgb_max_s,
+            self._spin_hsv_hue,
+            self._spin_hsv_min_s,
+            self._spin_hsv_max_s,
+            self._spin_hsv_min_v,
+            self._spin_hsv_max_v,
+        )
+
+        prev_updating = self._updating_ui
+        self._updating_ui = True
+        try:
+            if rule is None:
+                self._lbl_selected_swatch.setStyleSheet(
+                    "background-color: #1e293b; border: 1px dashed #475569; border-radius: 3px;"
+                )
+                self._lbl_selected_info.setText("尚未選取顏色，請先新增或吸取至少一個顏色")
+                self._btn_reset_color_rule.setEnabled(False)
+                for sp in all_spins:
+                    sp.setEnabled(False)
+                return
+
+            r, g, b = rule.rgb
+            self._lbl_selected_swatch.setStyleSheet(
+                f"background-color: rgb({r}, {g}, {b}); border: 1px solid #94a3b8; border-radius: 3px;"
+            )
+            slot_no = self._selected_color_index + 1
+            if is_hsv:
+                h, s, v = rgb_to_hsv_int(r, g, b)
+                self._lbl_selected_info.setText(
+                    f"選中 #{slot_no}：RGB({r},{g},{b})｜H {h}° / S {s}% / V {v}%"
+                )
+            else:
+                luma = rgb_luma_int(r, g, b)
+                chroma = rgb_chroma_int(r, g, b)
+                self._lbl_selected_info.setText(
+                    f"選中 #{slot_no}：RGB({r},{g},{b})｜亮度 {luma}｜彩度 {chroma}"
+                )
+
+            self._btn_reset_color_rule.setEnabled(True)
+            for sp in all_spins:
+                sp.setEnabled(True)
+
+            self._spin_rgb_tol.setValue(rule.rgb_tolerance)
+            self._spin_rgb_min_b.setValue(rule.rgb_min_brightness)
+            self._spin_rgb_max_b.setValue(rule.rgb_max_brightness)
+            self._spin_rgb_min_s.setValue(rule.rgb_min_saturation)
+            self._spin_rgb_max_s.setValue(rule.rgb_max_saturation)
+
+            self._spin_hsv_hue.setValue(rule.hsv_hue_tolerance)
+            self._spin_hsv_min_s.setValue(rule.hsv_min_saturation)
+            self._spin_hsv_max_s.setValue(rule.hsv_max_saturation)
+            self._spin_hsv_min_v.setValue(rule.hsv_min_value)
+            self._spin_hsv_max_v.setValue(rule.hsv_max_value)
+            self._update_hsv_hue_hint(rule.hsv_hue_tolerance)
+        finally:
+            self._updating_ui = prev_updating
+
+    def _update_hsv_hue_hint(self, hue_tol: int) -> None:
+        if hue_tol >= 180:
+            self._lbl_hsv_hue_hint.setText("目前：不限色相（純由飽和度＋明度篩選，適用黑白灰）")
+        else:
+            self._lbl_hsv_hue_hint.setText(
+                f"環狀比對 H ± {hue_tol}°（調到 180° 可忽略色相）"
+            )
+
+    def _on_rgb_rule_param_changed(self, source: str) -> None:
+        if self._updating_ui:
+            return
+        rule = self._get_selected_color_rule()
+        if rule is None:
+            return
+
+        self._updating_ui = True
+        try:
+            min_b = self._spin_rgb_min_b.value()
+            max_b = self._spin_rgb_max_b.value()
+            if source == "min_b" and min_b > max_b:
+                max_b = min_b
+                self._spin_rgb_max_b.setValue(max_b)
+            elif source == "max_b" and max_b < min_b:
+                min_b = max_b
+                self._spin_rgb_min_b.setValue(min_b)
+
+            min_s = self._spin_rgb_min_s.value()
+            max_s = self._spin_rgb_max_s.value()
+            if source == "min_s" and min_s > max_s:
+                max_s = min_s
+                self._spin_rgb_max_s.setValue(max_s)
+            elif source == "max_s" and max_s < min_s:
+                min_s = max_s
+                self._spin_rgb_min_s.setValue(min_s)
+
+            rule.rgb_tolerance = self._spin_rgb_tol.value()
+            rule.rgb_min_brightness = min_b
+            rule.rgb_max_brightness = max_b
+            rule.rgb_min_saturation = min_s
+            rule.rgb_max_saturation = max_s
+        finally:
+            self._updating_ui = False
+
+        self._refresh_filtered_preview()
+        self._schedule_save_config()
+
+    def _on_hsv_rule_param_changed(self, source: str) -> None:
+        if self._updating_ui:
+            return
+        rule = self._get_selected_color_rule()
+        if rule is None:
+            return
+
+        self._updating_ui = True
+        try:
+            min_s = self._spin_hsv_min_s.value()
+            max_s = self._spin_hsv_max_s.value()
+            if source == "min_s" and min_s > max_s:
+                max_s = min_s
+                self._spin_hsv_max_s.setValue(max_s)
+            elif source == "max_s" and max_s < min_s:
+                min_s = max_s
+                self._spin_hsv_min_s.setValue(min_s)
+
+            min_v = self._spin_hsv_min_v.value()
+            max_v = self._spin_hsv_max_v.value()
+            if source == "min_v" and min_v > max_v:
+                max_v = min_v
+                self._spin_hsv_max_v.setValue(max_v)
+            elif source == "max_v" and max_v < min_v:
+                min_v = max_v
+                self._spin_hsv_min_v.setValue(min_v)
+
+            rule.hsv_hue_tolerance = self._spin_hsv_hue.value()
+            rule.hsv_min_saturation = min_s
+            rule.hsv_max_saturation = max_s
+            rule.hsv_min_value = min_v
+            rule.hsv_max_value = max_v
+            self._update_hsv_hue_hint(rule.hsv_hue_tolerance)
+        finally:
+            self._updating_ui = False
+
+        self._refresh_filtered_preview()
+        self._schedule_save_config()
+
+    def _reset_selected_color_rule(self) -> None:
+        rule = self._get_selected_color_rule()
+        if rule is None:
+            return
+        if self._config.image_filter.mode == "target_color_hsv":
+            rule.reset_hsv_defaults()
+            self.statusBar().showMessage(
+                f"已為第 {self._selected_color_index + 1} 個顏色重新套用 HSV 智慧預設範圍"
+            )
+        else:
+            rule.reset_rgb_defaults(self._config.image_filter.color_tolerance)
+            self.statusBar().showMessage(
+                f"已重設第 {self._selected_color_index + 1} 個顏色的 RGB 過濾參數"
+            )
+        self._sync_selected_color_editor()
+        self._refresh_filtered_preview()
+        self._schedule_save_config()
+
     def _rebuild_color_chips(self) -> None:
-        """Render up to 8 target color chips in a compact 2x4 grid with right-click menu."""
+        """Render up to 8 shared target color chips in a compact 2x4 grid."""
         while self._color_grid.count():
             item = self._color_grid.takeAt(0)
             widget = item.widget()
             if widget is not None:
                 widget.deleteLater()
 
-        colors = self._config.image_filter.target_colors
+        rules = self._config.image_filter.color_rules
         self._lbl_color_count.setText(
-            f"已保留顏色 ({len(colors)} / {MAX_TARGET_COLORS})："
+            f"已保留顏色 ({len(rules)} / {MAX_TARGET_COLORS})："
         )
-        self._btn_add_color.setEnabled(len(colors) < MAX_TARGET_COLORS)
+        self._btn_add_color.setEnabled(len(rules) < MAX_TARGET_COLORS)
 
-        if not colors:
+        if not rules:
+            self._selected_color_index = 0
             empty_lbl = QLabel(
                 "尚未設定保留顏色，請點擊「點原圖吸色（放大鏡）」或「＋ 新增顏色...」"
             )
@@ -1414,17 +1847,35 @@ class MainWindow(QMainWindow):
             self._color_grid.addWidget(empty_lbl, 0, 0, 1, 4)
             return
 
-        for idx, (r, g, b) in enumerate(colors):
+        if self._selected_color_index >= len(rules):
+            self._selected_color_index = len(rules) - 1
+
+        for idx, rule in enumerate(rules):
+            r, g, b = rule.rgb
+            h, s, v = rgb_to_hsv_int(r, g, b)
             is_replacing = self._eyedropper_replace_index == idx
-            border_color = "#38bdf8" if is_replacing else "#334155"
-            border_width = "2px" if is_replacing else "1px"
+            is_selected = self._selected_color_index == idx
+
+            if is_replacing:
+                border_color = "#f59e0b"
+                border_width = "2px"
+                bg_color = "#2a2415"
+            elif is_selected:
+                border_color = "#38bdf8"
+                border_width = "2px"
+                bg_color = "#172b45"
+            else:
+                border_color = "#334155"
+                border_width = "1px"
+                bg_color = "#1e293b"
 
             chip = QFrame()
             chip.setToolTip(
-                f"RGB({r}, {g}, {b})｜左鍵色塊可調色，右鍵可修改顏色或用吸色工具取代"
+                f"RGB({r}, {g}, {b})｜HSV({h}°, {s}%, {v}%)\n"
+                "點擊色票可調整此色參數；點擊左側小色塊開調色盤；右鍵更多選項"
             )
             chip.setStyleSheet(
-                f"QFrame {{ background-color: #1e293b; border: {border_width} solid "
+                f"QFrame {{ background-color: {bg_color}; border: {border_width} solid "
                 f"{border_color}; border-radius: 6px; }}"
             )
             chip.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
@@ -1457,17 +1908,24 @@ class MainWindow(QMainWindow):
             )
             chip_row.addWidget(swatch_btn)
 
-            rgb_lbl = QLabel(f"{r},{g},{b}")
-            rgb_lbl.setStyleSheet(
-                "border: none; background: transparent; font-size: 11px; color: #e2e8f0;"
+            rgb_btn = QPushButton(f"{r},{g},{b}")
+            rgb_btn.setFlat(True)
+            rgb_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            rgb_btn.setStyleSheet(
+                "QPushButton { border: none; background: transparent; font-size: 11px; "
+                "color: #e2e8f0; text-align: left; padding: 1px 0; }"
+                "QPushButton:hover { color: #ffffff; }"
             )
-            rgb_lbl.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-            rgb_lbl.customContextMenuRequested.connect(
-                lambda pos, i=idx, w=rgb_lbl: self._show_color_chip_menu(
+            rgb_btn.clicked.connect(
+                lambda _checked=False, i=idx: self.select_target_color(i)
+            )
+            rgb_btn.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+            rgb_btn.customContextMenuRequested.connect(
+                lambda pos, i=idx, w=rgb_btn: self._show_color_chip_menu(
                     i, w.mapToGlobal(pos)
                 )
             )
-            chip_row.addWidget(rgb_lbl, stretch=1)
+            chip_row.addWidget(rgb_btn, stretch=1)
 
             del_btn = QPushButton("×")
             del_btn.setObjectName("chipDelBtn")
@@ -1485,6 +1943,9 @@ class MainWindow(QMainWindow):
     def _build_color_chip_menu(self, index: int) -> QMenu:
         """Create the right-click context menu for an existing target color chip."""
         menu = QMenu(self)
+        act_select = menu.addAction("選取此顏色調整參數")
+        act_select.triggered.connect(lambda: self.select_target_color(index))
+
         act_edit = menu.addAction("修改顏色（調色盤）...")
         act_edit.triggered.connect(lambda: self._edit_color_at(index))
 
@@ -1499,67 +1960,82 @@ class MainWindow(QMainWindow):
         return menu
 
     def _show_color_chip_menu(self, index: int, global_pos: QPoint) -> None:
-        if not (0 <= index < len(self._config.image_filter.target_colors)):
+        if not (0 <= index < len(self._config.image_filter.color_rules)):
             return
         menu = self._build_color_chip_menu(index)
         menu.exec(global_pos)
 
     def _start_eyedropper_replace_at(self, index: int) -> None:
         """Enter magnifier eyedropper mode to replace the color at `index`."""
-        if not (0 <= index < len(self._config.image_filter.target_colors)):
+        if not (0 <= index < len(self._config.image_filter.color_rules)):
             return
         self._eyedropper_replace_index = index
+        self._selected_color_index = index
         if self._btn_eyedropper.isChecked():
             self._on_eyedropper_toggled(True)
         else:
             self._btn_eyedropper.setChecked(True)
         self._rebuild_color_chips()
+        self._sync_selected_color_editor()
 
     def add_target_color(self, r: int, g: int, b: int) -> bool:
-        """Append a target RGB color (up to MAX_TARGET_COLORS). Returns True if added."""
+        """Append a shared target RGB color rule (up to MAX_TARGET_COLORS)."""
         rgb = (int(r), int(g), int(b))
-        colors = self._config.image_filter.target_colors
-        if rgb in colors:
-            self.statusBar().showMessage(f"顏色 RGB({r}, {g}, {b}) 已存在於清單中")
-            return False
-        if len(colors) >= MAX_TARGET_COLORS:
+        rules = self._config.image_filter.color_rules
+        for existing_idx, existing in enumerate(rules):
+            if existing.rgb == rgb:
+                self.select_target_color(existing_idx)
+                self.statusBar().showMessage(f"顏色 RGB({r}, {g}, {b}) 已存在於清單中")
+                return False
+        if len(rules) >= MAX_TARGET_COLORS:
             self.statusBar().showMessage(
                 f"已達最多 {MAX_TARGET_COLORS} 個自訂顏色上限，請先刪除一個顏色再新增"
             )
             return False
-        colors.append(rgb)
+        rules.append(
+            TargetColorRule.from_rgb(
+                rgb, rgb_tolerance=self._config.image_filter.color_tolerance
+            )
+        )
+        self._selected_color_index = len(rules) - 1
         self._rebuild_color_chips()
+        self._sync_selected_color_editor()
         self._refresh_filtered_preview()
         self._schedule_save_config()
         return True
 
     def replace_target_color(self, index: int, r: int, g: int, b: int) -> bool:
-        """Replace target RGB color at `index` safely."""
-        colors = self._config.image_filter.target_colors
-        if not (0 <= index < len(colors)):
+        """Replace target RGB color at `index` safely and refresh smart HSV bounds."""
+        rules = self._config.image_filter.color_rules
+        if not (0 <= index < len(rules)):
             return False
         new_rgb = (int(r), int(g), int(b))
-        if new_rgb in colors and colors[index] != new_rgb:
+        if any(i != index and rule.rgb == new_rgb for i, rule in enumerate(rules)):
             self.statusBar().showMessage(f"顏色 RGB({r}, {g}, {b}) 已存在於清單中")
             return False
-        colors[index] = new_rgb
+        rule = rules[index]
+        rule.rgb = new_rgb
+        rule.reset_hsv_defaults()
+        self._selected_color_index = index
         self._rebuild_color_chips()
+        self._sync_selected_color_editor()
         self._refresh_filtered_preview()
         self._schedule_save_config()
         return True
 
     def _add_color_via_dialog(self) -> None:
-        if len(self._config.image_filter.target_colors) >= MAX_TARGET_COLORS:
+        if len(self._config.image_filter.color_rules) >= MAX_TARGET_COLORS:
             return
         chosen = QColorDialog.getColor(QColor(255, 255, 255), self, "新增目標文字顏色")
         if chosen.isValid():
             self.add_target_color(chosen.red(), chosen.green(), chosen.blue())
 
     def _edit_color_at(self, index: int) -> None:
-        colors = self._config.image_filter.target_colors
-        if not (0 <= index < len(colors)):
+        rules = self._config.image_filter.color_rules
+        if not (0 <= index < len(rules)):
             return
-        r, g, b = colors[index]
+        self.select_target_color(index)
+        r, g, b = rules[index].rgb
         chosen = QColorDialog.getColor(QColor(r, g, b), self, "修改目標文字顏色")
         if chosen.isValid():
             self.replace_target_color(
@@ -1567,9 +2043,9 @@ class MainWindow(QMainWindow):
             )
 
     def _remove_color_at(self, index: int) -> None:
-        colors = self._config.image_filter.target_colors
-        if 0 <= index < len(colors):
-            colors.pop(index)
+        rules = self._config.image_filter.color_rules
+        if 0 <= index < len(rules):
+            rules.pop(index)
             if self._eyedropper_replace_index is not None:
                 if self._eyedropper_replace_index == index:
                     self._eyedropper_replace_index = None
@@ -1577,16 +2053,25 @@ class MainWindow(QMainWindow):
                         self._btn_eyedropper.setChecked(False)
                 elif self._eyedropper_replace_index > index:
                     self._eyedropper_replace_index -= 1
+            if not rules:
+                self._selected_color_index = 0
+            elif self._selected_color_index >= len(rules):
+                self._selected_color_index = len(rules) - 1
+            elif self._selected_color_index > index:
+                self._selected_color_index -= 1
             self._rebuild_color_chips()
+            self._sync_selected_color_editor()
             self._refresh_filtered_preview()
             self._schedule_save_config()
 
     def _clear_target_colors(self) -> None:
-        self._config.image_filter.target_colors.clear()
+        self._config.image_filter.color_rules.clear()
+        self._selected_color_index = 0
         self._eyedropper_replace_index = None
         if self._btn_eyedropper.isChecked():
             self._btn_eyedropper.setChecked(False)
         self._rebuild_color_chips()
+        self._sync_selected_color_editor()
         self._refresh_filtered_preview()
         self._schedule_save_config()
         self.statusBar().showMessage("已清空自訂保留顏色")

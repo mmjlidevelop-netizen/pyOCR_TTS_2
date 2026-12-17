@@ -14,9 +14,11 @@ from win_ocr_tts.config import (
     CaptureRegion,
     HotkeySettings,
     ImageFilterSettings,
+    TargetColorRule,
     TtsSettings,
     load_config,
     load_config_strict,
+    rgb_to_hsv_int,
     save_config,
 )
 
@@ -179,3 +181,72 @@ def test_normalization_clamps_out_of_range_values() -> None:
     assert cfg.image_filter.color_tolerance == 255
     assert cfg.preview_layout == "vertical"
     assert cfg.default_region is None
+
+
+def test_target_color_rule_smart_hsv_defaults_and_roundtrip(tmp_path: Path) -> None:
+    white_rule = TargetColorRule.from_rgb((255, 255, 255))
+    assert white_rule.hsv_hue_tolerance == 180
+    assert white_rule.hsv_min_saturation == 0
+    assert white_rule.hsv_max_saturation <= 25
+    assert white_rule.hsv_min_value >= 75
+
+    black_rule = TargetColorRule.from_rgb((0, 0, 0))
+    assert black_rule.hsv_hue_tolerance == 180
+    assert black_rule.hsv_max_value <= 25
+
+    yellow_rule = TargetColorRule.from_rgb((255, 240, 30))
+    h, s, v = rgb_to_hsv_int(255, 240, 30)
+    assert 50 <= h <= 60
+    assert s >= 80
+    assert v == 100
+    assert yellow_rule.hsv_hue_tolerance == 18
+    assert yellow_rule.hsv_min_saturation > 0
+
+    custom_rule = TargetColorRule(
+        rgb=(255, 240, 30),
+        rgb_tolerance=55,
+        rgb_min_brightness=140,
+        rgb_max_brightness=245,
+        rgb_min_saturation=80,
+        rgb_max_saturation=250,
+        hsv_hue_tolerance=22,
+        hsv_min_saturation=50,
+        hsv_max_saturation=98,
+        hsv_min_value=60,
+        hsv_max_value=100,
+    )
+    cfg = AppConfig(
+        image_filter=ImageFilterSettings(
+            mode="target_color_hsv",
+            color_rules=[white_rule, custom_rule],
+        )
+    )
+    path = tmp_path / "rules.json"
+    save_config(cfg, path)
+    loaded = load_config(path)
+    assert loaded == cfg
+    assert loaded.image_filter.mode == "target_color_hsv"
+    assert loaded.image_filter.color_rules[1] == custom_rule
+
+
+def test_target_color_rule_normalization_fixes_inverted_ranges() -> None:
+    bad = TargetColorRule(
+        rgb=(300, -10, 128),
+        rgb_tolerance=999,
+        rgb_min_brightness=200,
+        rgb_max_brightness=100,
+        rgb_min_saturation=150,
+        rgb_max_saturation=40,
+        hsv_hue_tolerance=500,
+        hsv_min_saturation=80,
+        hsv_max_saturation=20,
+        hsv_min_value=90,
+        hsv_max_value=30,
+    ).normalized()
+    assert bad.rgb == (255, 0, 128)
+    assert bad.rgb_tolerance == 255
+    assert bad.rgb_min_brightness == 200 and bad.rgb_max_brightness == 200
+    assert bad.rgb_min_saturation == 150 and bad.rgb_max_saturation == 150
+    assert bad.hsv_hue_tolerance == 180
+    assert bad.hsv_min_saturation == 80 and bad.hsv_max_saturation == 80
+    assert bad.hsv_min_value == 90 and bad.hsv_max_value == 90

@@ -9,11 +9,57 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
-VALID_FILTER_MODES = ("none", "white_text", "black_text", "target_color")
+VALID_FILTER_MODES = (
+    "none",
+    "white_text",
+    "black_text",
+    "target_color",
+    "target_color_hsv",
+)
 VALID_PREVIEW_LAYOUTS = ("horizontal", "vertical", "raw_only", "processed_only")
 VALID_TTS_ENGINES = ("edge", "winrt")
 DEFAULT_EDGE_VOICE_ID = "zh-CN-XiaoxiaoNeural"
 MAX_TARGET_COLORS = 8
+
+
+def rgb_to_hsv_int(r: int, g: int, b: int) -> tuple[int, int, int]:
+    """Convert 8-bit RGB (0..255) to integer HSV: H in 0..359, S in 0..100, V in 0..100."""
+    rc = _clamp_int(r, 0, 255) / 255.0
+    gc = _clamp_int(g, 0, 255) / 255.0
+    bc = _clamp_int(b, 0, 255) / 255.0
+    max_c = max(rc, gc, bc)
+    min_c = min(rc, gc, bc)
+    delta = max_c - min_c
+
+    v = int(round(max_c * 100.0))
+    s = 0 if max_c <= 0.0 else int(round((delta / max_c) * 100.0))
+
+    if delta <= 0.0:
+        h = 0
+    elif max_c == rc:
+        h = int(round(60.0 * (((gc - bc) / delta) % 6.0))) % 360
+    elif max_c == gc:
+        h = int(round(60.0 * (((bc - rc) / delta) + 2.0))) % 360
+    else:
+        h = int(round(60.0 * (((rc - gc) / delta) + 4.0))) % 360
+
+    return (h, max(0, min(100, s)), max(0, min(100, v)))
+
+
+def rgb_luma_int(r: int, g: int, b: int) -> int:
+    """Return ITU-R BT.601 perceived brightness (0..255) for an 8-bit RGB color."""
+    rc = _clamp_int(r, 0, 255)
+    gc = _clamp_int(g, 0, 255)
+    bc = _clamp_int(b, 0, 255)
+    return (299 * rc + 587 * gc + 114 * bc + 500) // 1000
+
+
+def rgb_chroma_int(r: int, g: int, b: int) -> int:
+    """Return RGB chroma max(R,G,B) - min(R,G,B) (0..255)."""
+    rc = _clamp_int(r, 0, 255)
+    gc = _clamp_int(g, 0, 255)
+    bc = _clamp_int(b, 0, 255)
+    return max(rc, gc, bc) - min(rc, gc, bc)
 
 
 @dataclass
@@ -104,6 +150,200 @@ class TtsSettings:
 
 
 @dataclass
+class TargetColorRule:
+    """One shared custom target color with independent RGB and HSV filter tuning."""
+
+    rgb: tuple[int, int, int] = (255, 255, 255)
+    # RGB mode ("target_color") per-color parameters
+    rgb_tolerance: int = 45
+    rgb_min_brightness: int = 0
+    rgb_max_brightness: int = 255
+    rgb_min_saturation: int = 0
+    rgb_max_saturation: int = 255
+    # HSV mode ("target_color_hsv") per-color parameters
+    hsv_hue_tolerance: int = 180
+    hsv_min_saturation: int = 0
+    hsv_max_saturation: int = 20
+    hsv_min_value: int = 80
+    hsv_max_value: int = 100
+
+    @classmethod
+    def smart_hsv_defaults(
+        cls, rgb: tuple[int, int, int]
+    ) -> tuple[int, int, int, int, int]:
+        """Derive sensible (hue_tol, min_s, max_s, min_v, max_v) from an RGB color."""
+        _, s, v = rgb_to_hsv_int(*rgb)
+        if s <= 15:
+            # Achromatic (white / black / gray): ignore hue, keep low saturation & local V band.
+            return (
+                180,
+                0,
+                max(20, min(100, s + 15)),
+                max(0, v - 20),
+                min(100, v + 20),
+            )
+        return (
+            18,
+            max(15, s - 30),
+            min(100, s + 30),
+            max(0, v - 30),
+            min(100, v + 30),
+        )
+
+    @classmethod
+    def from_rgb(
+        cls,
+        rgb: tuple[int, int, int],
+        *,
+        rgb_tolerance: int = 45,
+    ) -> TargetColorRule:
+        clean_rgb = (
+            _clamp_int(rgb[0], 0, 255),
+            _clamp_int(rgb[1], 0, 255),
+            _clamp_int(rgb[2], 0, 255),
+        )
+        hue_tol, min_s, max_s, min_v, max_v = cls.smart_hsv_defaults(clean_rgb)
+        return cls(
+            rgb=clean_rgb,
+            rgb_tolerance=_clamp_int(rgb_tolerance, 0, 255),
+            rgb_min_brightness=0,
+            rgb_max_brightness=255,
+            rgb_min_saturation=0,
+            rgb_max_saturation=255,
+            hsv_hue_tolerance=hue_tol,
+            hsv_min_saturation=min_s,
+            hsv_max_saturation=max_s,
+            hsv_min_value=min_v,
+            hsv_max_value=max_v,
+        )
+
+    def reset_rgb_defaults(self, default_tolerance: int = 45) -> None:
+        self.rgb_tolerance = _clamp_int(default_tolerance, 0, 255)
+        self.rgb_min_brightness = 0
+        self.rgb_max_brightness = 255
+        self.rgb_min_saturation = 0
+        self.rgb_max_saturation = 255
+
+    def reset_hsv_defaults(self) -> None:
+        hue_tol, min_s, max_s, min_v, max_v = self.smart_hsv_defaults(self.rgb)
+        self.hsv_hue_tolerance = hue_tol
+        self.hsv_min_saturation = min_s
+        self.hsv_max_saturation = max_s
+        self.hsv_min_value = min_v
+        self.hsv_max_value = max_v
+
+    def normalized(self) -> TargetColorRule:
+        clean_rgb = (
+            _clamp_int(self.rgb[0], 0, 255),
+            _clamp_int(self.rgb[1], 0, 255),
+            _clamp_int(self.rgb[2], 0, 255),
+        )
+        rgb_min_b = _clamp_int(self.rgb_min_brightness, 0, 255)
+        rgb_max_b = _clamp_int(self.rgb_max_brightness, 0, 255)
+        if rgb_min_b > rgb_max_b:
+            rgb_max_b = rgb_min_b
+
+        rgb_min_s = _clamp_int(self.rgb_min_saturation, 0, 255)
+        rgb_max_s = _clamp_int(self.rgb_max_saturation, 0, 255)
+        if rgb_min_s > rgb_max_s:
+            rgb_max_s = rgb_min_s
+
+        hsv_min_s = _clamp_int(self.hsv_min_saturation, 0, 100)
+        hsv_max_s = _clamp_int(self.hsv_max_saturation, 0, 100)
+        if hsv_min_s > hsv_max_s:
+            hsv_max_s = hsv_min_s
+
+        hsv_min_v = _clamp_int(self.hsv_min_value, 0, 100)
+        hsv_max_v = _clamp_int(self.hsv_max_value, 0, 100)
+        if hsv_min_v > hsv_max_v:
+            hsv_max_v = hsv_min_v
+
+        return TargetColorRule(
+            rgb=clean_rgb,
+            rgb_tolerance=_clamp_int(self.rgb_tolerance, 0, 255),
+            rgb_min_brightness=rgb_min_b,
+            rgb_max_brightness=rgb_max_b,
+            rgb_min_saturation=rgb_min_s,
+            rgb_max_saturation=rgb_max_s,
+            hsv_hue_tolerance=_clamp_int(self.hsv_hue_tolerance, 0, 180),
+            hsv_min_saturation=hsv_min_s,
+            hsv_max_saturation=hsv_max_s,
+            hsv_min_value=hsv_min_v,
+            hsv_max_value=hsv_max_v,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        norm = self.normalized()
+        return {
+            "rgb": list(norm.rgb),
+            "rgb_tolerance": norm.rgb_tolerance,
+            "rgb_min_brightness": norm.rgb_min_brightness,
+            "rgb_max_brightness": norm.rgb_max_brightness,
+            "rgb_min_saturation": norm.rgb_min_saturation,
+            "rgb_max_saturation": norm.rgb_max_saturation,
+            "hsv_hue_tolerance": norm.hsv_hue_tolerance,
+            "hsv_min_saturation": norm.hsv_min_saturation,
+            "hsv_max_saturation": norm.hsv_max_saturation,
+            "hsv_min_value": norm.hsv_min_value,
+            "hsv_max_value": norm.hsv_max_value,
+        }
+
+    @classmethod
+    def from_dict(
+        cls, data: Any, default_tolerance: int = 45
+    ) -> TargetColorRule | None:
+        if isinstance(data, (list, tuple)) and len(data) == 3:
+            rgb = (
+                _safe_int(data[0], 255),
+                _safe_int(data[1], 255),
+                _safe_int(data[2], 255),
+            )
+            return cls.from_rgb(rgb, rgb_tolerance=default_tolerance)
+        if not isinstance(data, dict):
+            return None
+        raw_rgb = data.get("rgb")
+        if not (isinstance(raw_rgb, (list, tuple)) and len(raw_rgb) == 3):
+            return None
+        rgb = (
+            _safe_int(raw_rgb[0], 255),
+            _safe_int(raw_rgb[1], 255),
+            _safe_int(raw_rgb[2], 255),
+        )
+        defaults = cls.from_rgb(rgb, rgb_tolerance=default_tolerance)
+        return cls(
+            rgb=defaults.rgb,
+            rgb_tolerance=_safe_int(data.get("rgb_tolerance"), defaults.rgb_tolerance),
+            rgb_min_brightness=_safe_int(
+                data.get("rgb_min_brightness"), defaults.rgb_min_brightness
+            ),
+            rgb_max_brightness=_safe_int(
+                data.get("rgb_max_brightness"), defaults.rgb_max_brightness
+            ),
+            rgb_min_saturation=_safe_int(
+                data.get("rgb_min_saturation"), defaults.rgb_min_saturation
+            ),
+            rgb_max_saturation=_safe_int(
+                data.get("rgb_max_saturation"), defaults.rgb_max_saturation
+            ),
+            hsv_hue_tolerance=_safe_int(
+                data.get("hsv_hue_tolerance"), defaults.hsv_hue_tolerance
+            ),
+            hsv_min_saturation=_safe_int(
+                data.get("hsv_min_saturation"), defaults.hsv_min_saturation
+            ),
+            hsv_max_saturation=_safe_int(
+                data.get("hsv_max_saturation"), defaults.hsv_max_saturation
+            ),
+            hsv_min_value=_safe_int(
+                data.get("hsv_min_value"), defaults.hsv_min_value
+            ),
+            hsv_max_value=_safe_int(
+                data.get("hsv_max_value"), defaults.hsv_max_value
+            ),
+        ).normalized()
+
+
+@dataclass(init=False)
 class ImageFilterSettings:
     """Settings for screenshot pre-processing prior to OCR."""
 
@@ -112,38 +352,80 @@ class ImageFilterSettings:
     white_max_saturation: int = 255
     black_max_brightness: int = 20
     black_max_saturation: int = 20
-    target_colors: list[tuple[int, int, int]] = field(
-        default_factory=lambda: [(255, 255, 255)]
+    color_rules: list[TargetColorRule] = field(
+        default_factory=lambda: [TargetColorRule.from_rgb((255, 255, 255))]
     )
     color_tolerance: int = 45
+
+    def __init__(
+        self,
+        mode: str = "white_text",
+        white_min_brightness: int = 205,
+        white_max_saturation: int = 255,
+        black_max_brightness: int = 20,
+        black_max_saturation: int = 20,
+        color_rules: list[TargetColorRule] | None = None,
+        color_tolerance: int = 45,
+        target_colors: list[tuple[int, int, int]] | None = None,
+    ) -> None:
+        self.mode = mode
+        self.white_min_brightness = white_min_brightness
+        self.white_max_saturation = white_max_saturation
+        self.black_max_brightness = black_max_brightness
+        self.black_max_saturation = black_max_saturation
+        self.color_tolerance = color_tolerance
+        if color_rules is not None:
+            self.color_rules = list(color_rules)
+        elif target_colors is not None:
+            self.color_rules = [
+                TargetColorRule.from_rgb(rgb, rgb_tolerance=color_tolerance)
+                for rgb in target_colors
+            ]
+        else:
+            self.color_rules = [
+                TargetColorRule.from_rgb((255, 255, 255), rgb_tolerance=color_tolerance)
+            ]
+
+    @property
+    def target_colors(self) -> list[tuple[int, int, int]]:
+        """Return the shared list of (R, G, B) tuples for compatibility."""
+        return [rule.rgb for rule in self.color_rules]
 
     @property
     def target_rgb(self) -> tuple[int, int, int]:
         """Return the primary (first) target RGB color for compatibility."""
-        if self.target_colors:
-            return self.target_colors[0]
+        if self.color_rules:
+            return self.color_rules[0].rgb
         return (255, 255, 255)
 
     def normalized(self) -> ImageFilterSettings:
         mode = self.mode if self.mode in VALID_FILTER_MODES else "white_text"
-        cleaned_colors: list[tuple[int, int, int]] = []
-        for item in self.target_colors[:MAX_TARGET_COLORS]:
-            if isinstance(item, (list, tuple)) and len(item) == 3:
-                rgb = (
-                    _clamp_int(item[0], 0, 255),
-                    _clamp_int(item[1], 0, 255),
-                    _clamp_int(item[2], 0, 255),
+        tol = _clamp_int(self.color_tolerance, 0, 255)
+        cleaned_rules: list[TargetColorRule] = []
+        seen_rgbs: set[tuple[int, int, int]] = set()
+        for item in self.color_rules:
+            if len(cleaned_rules) >= MAX_TARGET_COLORS:
+                break
+            if isinstance(item, TargetColorRule):
+                rule = item.normalized()
+            elif isinstance(item, (list, tuple)) and len(item) == 3:
+                rule = TargetColorRule.from_rgb(
+                    (int(item[0]), int(item[1]), int(item[2])),
+                    rgb_tolerance=tol,
                 )
-                if rgb not in cleaned_colors:
-                    cleaned_colors.append(rgb)
+            else:
+                continue
+            if rule.rgb not in seen_rgbs:
+                seen_rgbs.add(rule.rgb)
+                cleaned_rules.append(rule)
         return ImageFilterSettings(
             mode=mode,
             white_min_brightness=_clamp_int(self.white_min_brightness, 0, 255),
             white_max_saturation=_clamp_int(self.white_max_saturation, 0, 255),
             black_max_brightness=_clamp_int(self.black_max_brightness, 0, 255),
             black_max_saturation=_clamp_int(self.black_max_saturation, 0, 255),
-            target_colors=cleaned_colors,
-            color_tolerance=_clamp_int(self.color_tolerance, 0, 255),
+            color_rules=cleaned_rules,
+            color_tolerance=tol,
         )
 
     @classmethod
@@ -151,31 +433,30 @@ class ImageFilterSettings:
         if not isinstance(data, dict):
             return cls()
         defaults = cls()
+        tol = _clamp_int(
+            _safe_int(data.get("color_tolerance"), defaults.color_tolerance), 0, 255
+        )
 
-        parsed_colors: list[tuple[int, int, int]] = []
-        if "target_colors" in data and isinstance(data["target_colors"], list):
-            for entry in data["target_colors"][:MAX_TARGET_COLORS]:
-                if isinstance(entry, (list, tuple)) and len(entry) == 3:
-                    parsed_colors.append(
-                        (
-                            _safe_int(entry[0], 255),
-                            _safe_int(entry[1], 255),
-                            _safe_int(entry[2], 255),
-                        )
-                    )
+        parsed_rules: list[TargetColorRule] = []
+        if "color_rules" in data and isinstance(data["color_rules"], list):
+            for entry in data["color_rules"]:
+                rule = TargetColorRule.from_dict(entry, default_tolerance=tol)
+                if rule is not None:
+                    parsed_rules.append(rule)
+        elif "target_colors" in data and isinstance(data["target_colors"], list):
+            for entry in data["target_colors"]:
+                rule = TargetColorRule.from_dict(entry, default_tolerance=tol)
+                if rule is not None:
+                    parsed_rules.append(rule)
         elif "target_rgb" in data:
             # Backward compatibility with legacy single target_rgb configs
-            raw_rgb = data["target_rgb"]
-            if isinstance(raw_rgb, (list, tuple)) and len(raw_rgb) == 3:
-                parsed_colors.append(
-                    (
-                        _safe_int(raw_rgb[0], 255),
-                        _safe_int(raw_rgb[1], 255),
-                        _safe_int(raw_rgb[2], 255),
-                    )
-                )
+            rule = TargetColorRule.from_dict(data["target_rgb"], default_tolerance=tol)
+            if rule is not None:
+                parsed_rules.append(rule)
         else:
-            parsed_colors = list(defaults.target_colors)
+            parsed_rules = [
+                TargetColorRule.from_rgb((255, 255, 255), rgb_tolerance=tol)
+            ]
 
         return cls(
             mode=str(data.get("mode", defaults.mode)),
@@ -191,10 +472,8 @@ class ImageFilterSettings:
             black_max_saturation=_safe_int(
                 data.get("black_max_saturation"), defaults.black_max_saturation
             ),
-            target_colors=parsed_colors,
-            color_tolerance=_safe_int(
-                data.get("color_tolerance"), defaults.color_tolerance
-            ),
+            color_rules=parsed_rules,
+            color_tolerance=tol,
         ).normalized()
 
 
@@ -248,8 +527,11 @@ class AppConfig:
 
     def to_dict(self) -> dict[str, Any]:
         payload = asdict(self)
+        payload["image_filter"]["color_rules"] = [
+            rule.to_dict() for rule in self.image_filter.color_rules
+        ]
         payload["image_filter"]["target_colors"] = [
-            list(rgb) for rgb in self.image_filter.target_colors
+            list(rule.rgb) for rule in self.image_filter.color_rules
         ]
         return payload
 
