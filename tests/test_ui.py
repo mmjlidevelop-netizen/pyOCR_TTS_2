@@ -16,8 +16,18 @@ from PySide6.QtCore import QEvent, QPoint, Qt
 from PySide6.QtGui import QKeyEvent
 from PySide6.QtWidgets import QApplication
 
+from tests.test_edge_tts import (
+    make_mock_edge_playback_modules,
+    make_mock_edge_tts_module,
+)
 from tests.test_ocr_tts import _make_mock_ocr_modules, _make_mock_tts_modules
-from win_ocr_tts.config import MAX_TARGET_COLORS, AppConfig, CaptureRegion, load_config
+from win_ocr_tts.config import (
+    DEFAULT_EDGE_VOICE_ID,
+    MAX_TARGET_COLORS,
+    AppConfig,
+    CaptureRegion,
+    load_config,
+)
 from win_ocr_tts.hotkeys import GlobalHotkeyManager
 from win_ocr_tts.ui.main_window import MainWindow
 from win_ocr_tts.ui.tray import TrayController, create_app_icon
@@ -128,20 +138,28 @@ def test_main_window_filters_multicolor_loupe_tabs_ctrl_tab_tray_pause_and_quit(
         assert win._raw_container.isVisible()
         assert win._proc_container.isVisible()
 
-        # 5. Verify right panel stays fixed width when expanding/maximizing window
+        # 5. Verify right panel stays compact on expand by default, yet allows resizing up to ~40% width
         win.resize(1120, 720)
         qapp.processEvents()
         left_w_small = win._left_panel.width()
         right_w_small = win._right_tabs.width()
+        assert win._right_tabs.maximumWidth() == int(1120 * 0.40)
 
         win.resize(1920, 1080)
         qapp.processEvents()
         left_w_large = win._left_panel.width()
         right_w_large = win._right_tabs.width()
+        max_40_pct = int(1920 * 0.40)
 
         assert left_w_large > left_w_small + 600
-        assert right_w_large <= 420
+        assert win._right_tabs.maximumWidth() == max_40_pct
         assert abs(right_w_large - right_w_small) <= 40
+
+        # User drags splitter wider -> right panel expands up to 40% cap
+        win._main_splitter.setSizes([900, 1000])
+        qapp.processEvents()
+        assert win._right_tabs.width() > 600
+        assert win._right_tabs.width() <= max_40_pct
 
         # 6. Simulate default region selection & persistence
         arr = np.full((20, 40, 3), 30, dtype=np.uint8)
@@ -209,6 +227,120 @@ def test_main_window_filters_multicolor_loupe_tabs_ctrl_tab_tray_pause_and_quit(
         # 10. Verify hide_to_tray hides the window cleanly
         win.hide_to_tray()
         assert not win.isVisible()
+    finally:
+        win._force_quit = True
+        win.close()
+        hotkey_mgr.cleanup()
+        worker.shutdown()
+
+
+def test_edge_tts_engine_switch_voice_browser_pause_and_save_mp3(
+    qapp: QApplication, tmp_path: Path
+) -> None:
+    edge_records: dict[str, Any] = {}
+    edge_calls: list[dict[str, Any]] = []
+    worker = WinRTWorker(
+        ocr_modules=_make_mock_ocr_modules(["測試"]),
+        tts_modules=_make_mock_tts_modules({}),
+        edge_playback_modules=make_mock_edge_playback_modules(
+            edge_records, auto_finish=True
+        ),
+        edge_tts_module=make_mock_edge_tts_module(edge_calls),
+    )
+    worker.start()
+
+    cfg_path = tmp_path / "config.json"
+    cfg = AppConfig()
+    hotkey_mgr = GlobalHotkeyManager(qapp)
+    tray = TrayController(create_app_icon(), qapp)
+    win = MainWindow(
+        config=cfg,
+        worker=worker,
+        hotkey_manager=hotkey_mgr,
+        tray=tray,
+        config_path=cfg_path,
+    )
+
+    try:
+        # 1. Default engine is Edge TTS with zh-CN-XiaoxiaoNeural
+        assert cfg.tts.engine == "edge"
+        assert cfg.tts.edge_voice_id == DEFAULT_EDGE_VOICE_ID
+        assert win._combo_tts_engine.currentData() == "edge"
+        assert win._combo_voice.currentData() == DEFAULT_EDGE_VOICE_ID
+        assert not win._btn_browse_edge_voices.isHidden()
+        assert win._btn_refresh_voices.isHidden()
+
+        # 2. Switch to WinRT engine -> toggles action button & remembers separate voice_id
+        winrt_idx = win._combo_tts_engine.findData("winrt")
+        win._combo_tts_engine.setCurrentIndex(winrt_idx)
+        assert cfg.tts.engine == "winrt"
+        assert win._btn_browse_edge_voices.isHidden()
+        assert not win._btn_refresh_voices.isHidden()
+
+        # Switch back to Edge -> preserves edge_voice_id
+        edge_idx = win._combo_tts_engine.findData("edge")
+        win._combo_tts_engine.setCurrentIndex(edge_idx)
+        assert cfg.tts.engine == "edge"
+        assert win._combo_voice.currentData() == DEFAULT_EDGE_VOICE_ID
+
+        # 3. Open EdgeVoiceBrowserDialog with pre-loaded catalog, search, add & remove
+        win._edge_catalog = [
+            {
+                "label": "Microsoft 晓晓 Online (Natural) - Chinese (Mainland)",
+                "id": "zh-CN-XiaoxiaoNeural",
+                "locale": "zh-CN",
+                "gender": "Female",
+            },
+            {
+                "label": "Microsoft Guy Online (Natural) - English (United States)",
+                "id": "en-US-GuyNeural",
+                "locale": "en-US",
+                "gender": "Male",
+            },
+        ]
+        dialog = win.create_edge_voice_browser()
+        try:
+            assert dialog._table.rowCount() == 2
+            dialog._edit_search.setText("Guy")
+            assert dialog._table.rowCount() == 1
+            dialog._table.selectRow(0)
+            assert dialog._btn_add.isEnabled()
+            assert not dialog._btn_remove.isEnabled()
+
+            dialog._on_add_clicked()
+            assert cfg.tts.edge_voice_id == "en-US-GuyNeural"
+            assert win._combo_voice.currentData() == "en-US-GuyNeural"
+            assert dialog._btn_remove.isEnabled()
+
+            dialog._on_remove_clicked()
+            assert not any(v.id == "en-US-GuyNeural" for v in win._edge_voices)
+            assert cfg.tts.edge_voice_id == DEFAULT_EDGE_VOICE_ID
+        finally:
+            dialog.close()
+
+        # 4. Playback controls toggle cleanly
+        assert not win._btn_pause_tts.isEnabled()
+        win._set_playback_controls(speaking=True, paused=False)
+        assert win._btn_pause_tts.isEnabled()
+        assert win._btn_pause_tts.text() == "暫停"
+        win._set_playback_controls(speaking=True, paused=True)
+        assert win._btn_pause_tts.text() == "繼續"
+        win.stop_speaking()
+        assert not win._btn_pause_tts.isEnabled()
+
+        # 5. Save MP3 writes file via worker
+        mp3_out = tmp_path / "ocr_export.mp3"
+        assert win.save_text_to_mp3("匯出語音測試", mp3_out) is True
+        for _ in range(100):
+            qapp.processEvents()
+            if mp3_out.exists() and not win._is_saving_mp3:
+                break
+            import time
+
+            time.sleep(0.02)
+        assert mp3_out.exists()
+        assert mp3_out.read_bytes().startswith(b"MP3[")
+        assert win._btn_save_mp3.isEnabled()
     finally:
         win._force_quit = True
         win.close()

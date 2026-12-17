@@ -11,6 +11,8 @@ from typing import Any
 
 VALID_FILTER_MODES = ("none", "white_text", "target_color")
 VALID_PREVIEW_LAYOUTS = ("horizontal", "vertical", "raw_only", "processed_only")
+VALID_TTS_ENGINES = ("edge", "winrt")
+DEFAULT_EDGE_VOICE_ID = "zh-CN-XiaoxiaoNeural"
 MAX_TARGET_COLORS = 8
 
 
@@ -55,9 +57,11 @@ class CaptureRegion:
 
 @dataclass
 class TtsSettings:
-    """Settings for Windows native offline Text-to-Speech."""
+    """Settings for Text-to-Speech (Microsoft Edge Neural TTS & Windows WinRT offline TTS)."""
 
+    engine: str = "edge"
     voice_id: str = ""
+    edge_voice_id: str = DEFAULT_EDGE_VOICE_ID
     rate: float = 1.0
     pitch: float = 1.0
     volume: float = 1.0
@@ -65,8 +69,14 @@ class TtsSettings:
     interrupt_previous: bool = True
 
     def normalized(self) -> TtsSettings:
+        engine = str(self.engine or "edge").strip().lower()
+        if engine not in VALID_TTS_ENGINES:
+            engine = "edge"
+        edge_voice = str(self.edge_voice_id or "").strip() or DEFAULT_EDGE_VOICE_ID
         return TtsSettings(
+            engine=engine,
             voice_id=str(self.voice_id or ""),
+            edge_voice_id=edge_voice,
             rate=max(0.5, min(3.0, float(self.rate))),
             pitch=max(0.5, min(2.0, float(self.pitch))),
             volume=max(0.0, min(1.0, float(self.volume))),
@@ -80,7 +90,9 @@ class TtsSettings:
             return cls()
         defaults = cls()
         return cls(
+            engine=str(data.get("engine", defaults.engine)),
             voice_id=str(data.get("voice_id", defaults.voice_id)),
+            edge_voice_id=str(data.get("edge_voice_id", defaults.edge_voice_id)),
             rate=_safe_float(data.get("rate"), defaults.rate),
             pitch=_safe_float(data.get("pitch"), defaults.pitch),
             volume=_safe_float(data.get("volume"), defaults.volume),
@@ -96,8 +108,8 @@ class ImageFilterSettings:
     """Settings for screenshot pre-processing prior to OCR."""
 
     mode: str = "white_text"
-    white_min_brightness: int = 200
-    white_max_saturation: int = 45
+    white_min_brightness: int = 205
+    white_max_saturation: int = 255
     target_colors: list[tuple[int, int, int]] = field(
         default_factory=lambda: [(255, 255, 255)]
     )

@@ -8,6 +8,7 @@ import pytest
 
 from win_ocr_tts.app import parse_cli_args, resolve_startup_config
 from win_ocr_tts.config import (
+    DEFAULT_EDGE_VOICE_ID,
     MAX_TARGET_COLORS,
     AppConfig,
     CaptureRegion,
@@ -23,14 +24,16 @@ from win_ocr_tts.config import (
 def test_default_config_values() -> None:
     cfg = AppConfig()
     assert cfg.image_filter.mode == "white_text"
-    assert cfg.image_filter.white_min_brightness == 200
-    assert cfg.image_filter.white_max_saturation == 45
+    assert cfg.image_filter.white_min_brightness == 205
+    assert cfg.image_filter.white_max_saturation == 255
     assert cfg.image_filter.target_colors == [(255, 255, 255)]
     assert cfg.preview_layout == "vertical"
     assert cfg.hotkeys.capture_region == "Ctrl+Alt+S"
     assert cfg.hotkeys.set_default_region == "Ctrl+Alt+D"
     assert cfg.hotkeys.capture_default_region == "Ctrl+Alt+Q"
     assert cfg.hotkeys.stop_speaking == "Ctrl+Alt+X"
+    assert cfg.tts.engine == "edge"
+    assert cfg.tts.edge_voice_id == DEFAULT_EDGE_VOICE_ID
     assert cfg.tts.auto_speak is True
     assert cfg.minimize_to_tray is True
     assert cfg.default_region is None
@@ -48,7 +51,9 @@ def test_save_and_load_roundtrip_with_multiple_colors(tmp_path: Path) -> None:
         ocr_language="zh-Hant-TW",
         clean_cjk_spaces=False,
         tts=TtsSettings(
+            engine="winrt",
             voice_id="Microsoft Hanhan",
+            edge_voice_id="zh-TW-HsiaoChenNeural",
             rate=1.35,
             pitch=0.95,
             volume=0.8,
@@ -136,7 +141,13 @@ def test_cli_config_import_resolves_and_persists(tmp_path: Path) -> None:
 def test_normalization_clamps_out_of_range_values() -> None:
     cfg = AppConfig.from_dict(
         {
-            "tts": {"rate": 99.0, "pitch": -1.0, "volume": 5.0},
+            "tts": {
+                "engine": "invalid_engine",
+                "edge_voice_id": "   ",
+                "rate": 99.0,
+                "pitch": -1.0,
+                "volume": 5.0,
+            },
             "image_filter": {
                 "mode": "unsupported_mode",
                 "white_min_brightness": 999,
@@ -148,6 +159,8 @@ def test_normalization_clamps_out_of_range_values() -> None:
             "default_region": {"left": 10, "top": 20, "width": 0, "height": 50},
         }
     )
+    assert cfg.tts.engine == "edge"
+    assert cfg.tts.edge_voice_id == DEFAULT_EDGE_VOICE_ID
     assert cfg.tts.rate == 3.0
     assert cfg.tts.pitch == 0.5
     assert cfg.tts.volume == 1.0

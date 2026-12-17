@@ -10,6 +10,10 @@ from typing import Any
 import pytest
 from PIL import Image
 
+from tests.test_edge_tts import (
+    make_mock_edge_playback_modules,
+    make_mock_edge_tts_module,
+)
 from win_ocr_tts.config import TtsSettings
 from win_ocr_tts.ocr import clean_cjk_spacing, list_ocr_languages, ocr_pil_image_async
 from win_ocr_tts.tts import WinRTTtsPlayer, list_tts_voices, select_voice
@@ -243,7 +247,9 @@ def test_worker_end_to_end_ocr_and_speak() -> None:
             image=Image.new("RGB", (40, 20), color=(0, 0, 0)),
             ocr_language="zh-Hant-TW",
             clean_cjk_spaces=True,
-            tts_settings=TtsSettings(voice_id="voice-zh-tw", auto_speak=True),
+            tts_settings=TtsSettings(
+                engine="winrt", voice_id="voice-zh-tw", auto_speak=True
+            ),
             speak_after=True,
             on_ocr_done=lambda res: ocr_texts.append(res.text),
             on_tts_finished=lambda: done.set(),
@@ -254,5 +260,51 @@ def test_worker_end_to_end_ocr_and_speak() -> None:
         assert not errors
         assert ocr_texts == ["截圖測試"]
         assert tts_records["spoken_text"] == "截圖測試"
+    finally:
+        worker.shutdown()
+
+
+def test_worker_end_to_end_ocr_and_edge_tts() -> None:
+    edge_records: dict[str, Any] = {}
+    edge_calls: list[dict[str, Any]] = []
+    ocr_mods = _make_mock_ocr_modules(["邊 緣 語 音 測 試"])
+    tts_mods = _make_mock_tts_modules({})
+    edge_playback_mods = make_mock_edge_playback_modules(edge_records, auto_finish=True)
+    edge_tts_mod = make_mock_edge_tts_module(edge_calls)
+
+    worker = WinRTWorker(
+        ocr_modules=ocr_mods,
+        tts_modules=tts_mods,
+        edge_playback_modules=edge_playback_mods,
+        edge_tts_module=edge_tts_mod,
+    )
+    worker.start()
+    try:
+        done = threading.Event()
+        ocr_texts: list[str] = []
+        errors: list[str] = []
+
+        worker.submit_ocr(
+            image=Image.new("RGB", (40, 20), color=(0, 0, 0)),
+            ocr_language="zh-Hant-TW",
+            clean_cjk_spaces=True,
+            tts_settings=TtsSettings(
+                engine="edge",
+                edge_voice_id="zh-CN-XiaoxiaoNeural",
+                auto_speak=True,
+            ),
+            speak_after=True,
+            on_ocr_done=lambda res: ocr_texts.append(res.text),
+            on_tts_finished=lambda: done.set(),
+            on_error=lambda err: (errors.append(err), done.set()),
+        )
+
+        assert done.wait(timeout=5.0), "Worker Edge TTS task timed out"
+        assert not errors
+        assert ocr_texts == ["邊緣語音測試"]
+        assert len(edge_calls) == 1
+        assert edge_calls[0]["text"] == "邊緣語音測試"
+        assert edge_calls[0]["voice"] == "zh-CN-XiaoxiaoNeural"
+        assert len(edge_records["played_chunks"]) == 1
     finally:
         worker.shutdown()

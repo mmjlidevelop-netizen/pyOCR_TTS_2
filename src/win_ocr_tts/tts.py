@@ -102,11 +102,51 @@ class WinRTTtsPlayer:
         self._active_event: asyncio.Event | None = None
         self._active_loop: asyncio.AbstractEventLoop | None = None
         self._stopped_flag = False
+        self._speaking = False
+        self._paused = False
+
+    @property
+    def is_speaking(self) -> bool:
+        with self._lock:
+            return self._speaking
+
+    @property
+    def is_paused(self) -> bool:
+        with self._lock:
+            return self._speaking and self._paused
+
+    def pause(self) -> bool:
+        """Pause active speech playback (safe to call from any thread)."""
+        with self._lock:
+            if not self._speaking or self._paused or self._active_player is None:
+                return False
+            player = self._active_player
+            self._paused = True
+        try:
+            player.pause()
+            return True
+        except Exception:
+            return False
+
+    def resume(self) -> bool:
+        """Resume paused speech playback (safe to call from any thread)."""
+        with self._lock:
+            if not self._speaking or not self._paused or self._active_player is None:
+                return False
+            player = self._active_player
+            self._paused = False
+        try:
+            player.play()
+            return True
+        except Exception:
+            return False
 
     def stop(self) -> None:
         """Immediately stop any active speech playback (safe to call from any thread)."""
         with self._lock:
             self._stopped_flag = True
+            self._speaking = False
+            self._paused = False
             player = self._active_player
             event = self._active_event
             loop = self._active_loop
@@ -191,6 +231,8 @@ class WinRTTtsPlayer:
 
         with self._lock:
             self._stopped_flag = False
+            self._speaking = True
+            self._paused = False
             self._active_player = player
             self._active_event = done_event
             self._active_loop = loop
@@ -206,6 +248,8 @@ class WinRTTtsPlayer:
                     self._active_player = None
                     self._active_event = None
                     self._active_loop = None
+                    self._speaking = False
+                    self._paused = False
             try:
                 if hasattr(player, "remove_media_ended"):
                     player.remove_media_ended(ended_token)

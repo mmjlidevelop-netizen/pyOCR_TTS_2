@@ -51,13 +51,16 @@ from PySide6.QtWidgets import (
 
 from ..capture import capture_region, capture_virtual_screen
 from ..config import (
+    DEFAULT_EDGE_VOICE_ID,
     MAX_TARGET_COLORS,
     AppConfig,
     CaptureRegion,
     HotkeySettings,
+    get_default_config_path,
     load_config_strict,
     save_config,
 )
+from ..edge_voices import EdgeVoiceEntry, load_edge_voices
 from ..hotkeys import GlobalHotkeyManager
 from ..image_processing import process_image, sample_pixel_rgb
 from ..ocr import OcrLanguageInfo, OcrResult
@@ -65,6 +68,7 @@ from ..tts import VoiceInfo
 from ..worker import WinRTWorker
 from .overlay import RegionSelectorOverlay, pil_to_qpixmap
 from .tray import TrayController
+from .voice_browser_dialog import EdgeVoiceBrowserDialog
 
 DARK_STYLESHEET = """
 QMainWindow, QWidget {
@@ -240,8 +244,11 @@ class _WorkerSignalBridge(QObject):
     capabilities_loaded = Signal(object, object)
     ocr_finished = Signal(object)
     tts_started = Signal(str)
+    tts_status = Signal(str)
     tts_finished = Signal()
     worker_error = Signal(str)
+    mp3_saved = Signal(str)
+    mp3_save_error = Signal(str)
 
 
 class MagnifierLoupe(QWidget):
@@ -510,6 +517,11 @@ class MainWindow(QMainWindow):
         super().__init__(parent)
         self._config = config
         self._config_path = config_path
+        self._config_dir = (
+            config_path.parent
+            if config_path is not None
+            else get_default_config_path().parent
+        )
         self._worker = worker
         self._hotkey_manager = hotkey_manager
         self._tray = tray
@@ -523,19 +535,29 @@ class MainWindow(QMainWindow):
         self._updating_ui = False
         self._eyedropper_replace_index: int | None = None
 
+        self._winrt_voices: list[VoiceInfo] = []
+        self._edge_voices, _edge_warn = load_edge_voices(self._config_dir)
+        self._edge_catalog: list[dict[str, str]] | None = None
+        self._is_speaking = False
+        self._is_paused = False
+        self._is_saving_mp3 = False
+
         self._bridge = _WorkerSignalBridge(self)
         self._bridge.capabilities_loaded.connect(self._on_capabilities_loaded)
         self._bridge.ocr_finished.connect(self._on_ocr_finished)
         self._bridge.tts_started.connect(self._on_tts_started)
+        self._bridge.tts_status.connect(self._on_tts_status)
         self._bridge.tts_finished.connect(self._on_tts_finished)
         self._bridge.worker_error.connect(self._on_worker_error)
+        self._bridge.mp3_saved.connect(self._on_mp3_saved)
+        self._bridge.mp3_save_error.connect(self._on_mp3_save_error)
 
         self._save_timer = QTimer(self)
         self._save_timer.setSingleShot(True)
         self._save_timer.setInterval(300)
         self._save_timer.timeout.connect(self._persist_config_now)
 
-        self.setWindowTitle("Win11 離線截圖 OCR + TTS")
+        self.setWindowTitle("Win11 截圖 OCR + TTS（Edge 神經語音 / WinRT 離線）")
         self.resize(1120, 720)
         self.setMinimumSize(880, 580)
         self.setStyleSheet(DARK_STYLESHEET)
@@ -582,6 +604,11 @@ class MainWindow(QMainWindow):
         self._btn_cap_default.clicked.connect(self.capture_default_and_read)
         top_bar.addWidget(self._btn_cap_default)
 
+        self._btn_pause_tts = QPushButton("暫停")
+        self._btn_pause_tts.setEnabled(False)
+        self._btn_pause_tts.clicked.connect(self.toggle_pause_speaking)
+        top_bar.addWidget(self._btn_pause_tts)
+
         self._btn_stop_tts = QPushButton("停止朗讀")
         self._btn_stop_tts.setObjectName("dangerBtn")
         self._btn_stop_tts.clicked.connect(self.stop_speaking)
@@ -606,15 +633,15 @@ class MainWindow(QMainWindow):
         main_layout.addLayout(top_bar)
 
         # Center Splitter:
-        # Left panel expands on maximize/fullscreen; right panel keeps fixed width.
+        # Left panel takes extra space on maximize; right panel is user-resizable up to 40% window width.
         self._main_splitter = QSplitter(Qt.Orientation.Horizontal)
         self._left_panel = self._build_left_panel()
         self._right_tabs = self._build_right_tabs()
         self._right_tabs.setMinimumWidth(380)
-        self._right_tabs.setMaximumWidth(420)
         self._right_tabs.setSizePolicy(
-            QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Expanding
+            QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Expanding
         )
+        self._update_right_panel_max_width()
 
         self._main_splitter.addWidget(self._left_panel)
         self._main_splitter.addWidget(self._right_tabs)
@@ -625,7 +652,7 @@ class MainWindow(QMainWindow):
         self._main_splitter.setSizes([700, 400])
         main_layout.addWidget(self._main_splitter, stretch=1)
 
-        self.statusBar().showMessage("就緒（完全本機離線運作）")
+        self._update_ready_status()
 
     def _build_left_panel(self) -> QWidget:
         panel = QWidget()
@@ -658,7 +685,7 @@ class MainWindow(QMainWindow):
         white_form.setContentsMargins(0, 4, 0, 0)
 
         self._slider_white_brightness, self._lbl_white_brightness = self._make_slider(
-            0, 255, 200
+            0, 255, 205
         )
         self._slider_white_brightness.valueChanged.connect(self._on_filter_param_changed)
         white_form.addRow(
@@ -666,7 +693,7 @@ class MainWindow(QMainWindow):
             self._wrap_slider(self._slider_white_brightness, self._lbl_white_brightness),
         )
 
-        self._slider_white_sat, self._lbl_white_sat = self._make_slider(0, 255, 45)
+        self._slider_white_sat, self._lbl_white_sat = self._make_slider(0, 255, 255)
         self._slider_white_sat.valueChanged.connect(self._on_filter_param_changed)
         white_form.addRow(
             "最大彩度 (濾除彩色雜訊)：",
@@ -863,6 +890,13 @@ class MainWindow(QMainWindow):
         btn_copy.clicked.connect(self._copy_ocr_text)
         action_row.addWidget(btn_copy)
 
+        self._btn_save_mp3 = QPushButton("儲存 MP3...")
+        self._btn_save_mp3.setToolTip(
+            "使用 Edge TTS 將目前文字匯出為 MP3（命中快取時將直接寫出）"
+        )
+        self._btn_save_mp3.clicked.connect(self._save_ocr_mp3_dialog)
+        action_row.addWidget(self._btn_save_mp3)
+
         btn_clear = QPushButton("清除")
         btn_clear.clicked.connect(self._txt_ocr_result.clear)
         action_row.addWidget(btn_clear)
@@ -878,15 +912,29 @@ class MainWindow(QMainWindow):
         form = QFormLayout()
         form.setSpacing(10)
 
+        self._combo_tts_engine = QComboBox()
+        self._combo_tts_engine.addItem(
+            "Microsoft Edge 線上神經語音 (Edge TTS)", "edge"
+        )
+        self._combo_tts_engine.addItem("Windows 11 本機離線語音 (WinRT)", "winrt")
+        self._combo_tts_engine.currentIndexChanged.connect(self._on_tts_engine_changed)
+        form.addRow("語音引擎：", self._combo_tts_engine)
+
         voice_row = QHBoxLayout()
         self._combo_voice = QComboBox()
-        self._combo_voice.addItem("系統預設語音", "")
         self._combo_voice.currentIndexChanged.connect(self._on_tts_setting_changed)
         voice_row.addWidget(self._combo_voice, stretch=1)
 
-        btn_refresh_voices = QPushButton("重新整理")
-        btn_refresh_voices.clicked.connect(self.refresh_capabilities)
-        voice_row.addWidget(btn_refresh_voices)
+        self._btn_browse_edge_voices = QPushButton("＋ 新增語音...")
+        self._btn_browse_edge_voices.setToolTip(
+            "瀏覽並試聽超過 300 種 Microsoft Edge 神經語音"
+        )
+        self._btn_browse_edge_voices.clicked.connect(self._open_edge_voice_browser)
+        voice_row.addWidget(self._btn_browse_edge_voices)
+
+        self._btn_refresh_voices = QPushButton("重新整理")
+        self._btn_refresh_voices.clicked.connect(self.refresh_capabilities)
+        voice_row.addWidget(self._btn_refresh_voices)
         form.addRow("預設語音：", voice_row)
 
         # Rate: 50..300 -> 0.5x..3.0x
@@ -906,6 +954,11 @@ class MainWindow(QMainWindow):
 
         layout.addLayout(form)
 
+        self._lbl_tts_engine_hint = QLabel("")
+        self._lbl_tts_engine_hint.setObjectName("hintLabel")
+        self._lbl_tts_engine_hint.setWordWrap(True)
+        layout.addWidget(self._lbl_tts_engine_hint)
+
         self._chk_auto_speak = QCheckBox("截圖 OCR 完成後自動以預設語音朗讀")
         self._chk_auto_speak.toggled.connect(self._on_tts_setting_changed)
         layout.addWidget(self._chk_auto_speak)
@@ -917,7 +970,7 @@ class MainWindow(QMainWindow):
         # Test TTS Box
         test_group = QGroupBox("語音試聽")
         test_layout = QVBoxLayout(test_group)
-        self._txt_tts_test = QLineEdit("你好，這是 Windows 11 離線語音測試。")
+        self._txt_tts_test = QLineEdit("你好，這是語音朗讀測試。")
         test_layout.addWidget(self._txt_tts_test)
 
         test_btns = QHBoxLayout()
@@ -925,6 +978,11 @@ class MainWindow(QMainWindow):
         btn_test_speak.setObjectName("primaryBtn")
         btn_test_speak.clicked.connect(self._test_speak)
         test_btns.addWidget(btn_test_speak)
+
+        self._btn_test_pause = QPushButton("暫停")
+        self._btn_test_pause.setEnabled(False)
+        self._btn_test_pause.clicked.connect(self.toggle_pause_speaking)
+        test_btns.addWidget(self._btn_test_pause)
 
         btn_test_stop = QPushButton("停止朗讀")
         btn_test_stop.setObjectName("dangerBtn")
@@ -1075,9 +1133,9 @@ class MainWindow(QMainWindow):
 
             tts = self._config.tts.normalized()
             self._config.tts = tts
-            voice_idx = self._combo_voice.findData(tts.voice_id)
-            if voice_idx >= 0:
-                self._combo_voice.setCurrentIndex(voice_idx)
+            eng_idx = self._combo_tts_engine.findData(tts.engine)
+            self._combo_tts_engine.setCurrentIndex(eng_idx if eng_idx >= 0 else 0)
+            self._repopulate_voice_combo()
             self._slider_rate.setValue(int(round(tts.rate * 100)))
             self._lbl_rate.setText(f"{tts.rate:.2f}x")
             self._slider_pitch.setValue(int(round(tts.pitch * 100)))
@@ -1244,6 +1302,7 @@ class MainWindow(QMainWindow):
     def _on_capabilities_loaded(
         self, languages: list[OcrLanguageInfo], voices: list[VoiceInfo]
     ) -> None:
+        self._winrt_voices = list(voices)
         self._updating_ui = True
         try:
             saved_lang = self._config.ocr_language
@@ -1254,18 +1313,18 @@ class MainWindow(QMainWindow):
             lang_idx = self._combo_ocr_lang.findData(saved_lang)
             self._combo_ocr_lang.setCurrentIndex(lang_idx if lang_idx >= 0 else 0)
 
-            saved_voice = self._config.tts.voice_id
-            self._combo_voice.clear()
-            self._combo_voice.addItem("系統預設語音", "")
-            for voice in voices:
-                self._combo_voice.addItem(voice.format_label(), voice.id)
-            voice_idx = self._combo_voice.findData(saved_voice)
-            self._combo_voice.setCurrentIndex(voice_idx if voice_idx >= 0 else 0)
+            if self._config.tts.engine == "winrt":
+                self._repopulate_voice_combo()
         finally:
             self._updating_ui = False
 
+        mode_label = (
+            "Edge 線上神經語音"
+            if self._config.tts.engine == "edge"
+            else "Windows 本機離線語音"
+        )
         self.statusBar().showMessage(
-            f"已偵測 {len(languages)} 種 OCR 語言、{len(voices)} 種本機離線語音"
+            f"已偵測 {len(languages)} 種 OCR 語言、{len(voices)} 種本機語音（目前引擎：{mode_label}）"
         )
 
     # ------------------------------------------------------------------
@@ -1710,10 +1769,25 @@ class MainWindow(QMainWindow):
         self, image: Image.Image, run_ocr: bool, speak_after: bool
     ) -> None:
         self._raw_image = image
-        self._preview_raw.set_pil_image(image)
-        self._refresh_filtered_preview()
+        self._processed_image = process_image(image, self._config.image_filter)
         if run_ocr and self._processed_image is not None:
+            # Launch OCR + TTS immediately before QPixmap conversion/scaling on GUI thread
             self._submit_ocr_pipeline(self._processed_image, speak_after=speak_after)
+            raw_ref = self._raw_image
+            proc_ref = self._processed_image
+            QTimer.singleShot(
+                0, lambda: self._render_captured_previews(raw_ref, proc_ref)
+            )
+        else:
+            self._render_captured_previews(self._raw_image, self._processed_image)
+
+    def _render_captured_previews(
+        self, raw_img: Image.Image | None, proc_img: Image.Image | None
+    ) -> None:
+        if raw_img is self._raw_image:
+            self._preview_raw.set_pil_image(raw_img)
+        if proc_img is self._processed_image:
+            self._preview_processed.set_pil_image(proc_img)
 
     def _submit_ocr_pipeline(self, image: Image.Image, speak_after: bool) -> None:
         self.statusBar().showMessage("正在執行 Windows 原生 OCR 辨識...")
@@ -1727,6 +1801,7 @@ class MainWindow(QMainWindow):
             on_tts_started=lambda txt: self._bridge.tts_started.emit(txt),
             on_tts_finished=lambda: self._bridge.tts_finished.emit(),
             on_error=lambda err: self._bridge.worker_error.emit(err),
+            on_tts_status=lambda msg: self._bridge.tts_status.emit(msg),
         )
 
     def _update_default_region_label(self) -> None:
@@ -1746,6 +1821,101 @@ class MainWindow(QMainWindow):
     # OCR & TTS Controls
     # ------------------------------------------------------------------
 
+    def _update_ready_status(self) -> None:
+        if self._config.tts.engine == "edge":
+            self.statusBar().showMessage("就緒（Edge TTS 線上低延遲串流模式）")
+        else:
+            self.statusBar().showMessage("就緒（Windows 本機離線模式）")
+
+    def _set_playback_controls(self, speaking: bool, paused: bool) -> None:
+        self._is_speaking = speaking
+        self._is_paused = speaking and paused
+        label = "繼續" if self._is_paused else "暫停"
+        self._btn_pause_tts.setEnabled(speaking)
+        self._btn_pause_tts.setText(label)
+        self._btn_test_pause.setEnabled(speaking)
+        self._btn_test_pause.setText(label)
+
+    def _repopulate_voice_combo(self) -> None:
+        """Populate voice dropdown and toggle action button based on active TTS engine."""
+        prev_updating = self._updating_ui
+        self._updating_ui = True
+        try:
+            self._combo_voice.clear()
+            if self._config.tts.engine == "edge":
+                self._btn_browse_edge_voices.setVisible(True)
+                self._btn_refresh_voices.setVisible(False)
+                self._lbl_tts_engine_hint.setText(
+                    "需連接網路；常駐預連線＋逐包即時邊收邊播以大幅縮短首字等待，點「＋ 新增語音...」可瀏覽 300+ 微軟神經語音。"
+                )
+                for entry in self._edge_voices:
+                    self._combo_voice.addItem(entry.label, entry.id)
+
+                saved_edge = self._config.tts.edge_voice_id or DEFAULT_EDGE_VOICE_ID
+                idx = self._combo_voice.findData(saved_edge)
+                if idx < 0 and saved_edge:
+                    # Preserve custom voice ID from imported configs even if not in local list
+                    self._combo_voice.addItem(saved_edge, saved_edge)
+                    idx = self._combo_voice.count() - 1
+                self._combo_voice.setCurrentIndex(idx if idx >= 0 else 0)
+            else:
+                self._btn_browse_edge_voices.setVisible(False)
+                self._btn_refresh_voices.setVisible(True)
+                self._lbl_tts_engine_hint.setText(
+                    "100% 本機離線運作，直接呼叫 Windows 11 OneCore 語音，不需網路連線。"
+                )
+                self._combo_voice.addItem("系統預設語音", "")
+                for voice in self._winrt_voices:
+                    self._combo_voice.addItem(voice.format_label(), voice.id)
+                idx = self._combo_voice.findData(self._config.tts.voice_id)
+                self._combo_voice.setCurrentIndex(idx if idx >= 0 else 0)
+        finally:
+            self._updating_ui = prev_updating
+
+    def _on_tts_engine_changed(self) -> None:
+        if self._updating_ui:
+            return
+        engine = str(self._combo_tts_engine.currentData() or "edge")
+        self._config.tts.engine = engine
+        self._repopulate_voice_combo()
+        self._update_ready_status()
+        self._schedule_save_config()
+
+    def create_edge_voice_browser(self) -> EdgeVoiceBrowserDialog:
+        """Create the Edge Voice Browser dialog wired to this window and worker."""
+
+        def _on_catalog_loaded(catalog: list[dict[str, str]]) -> None:
+            self._edge_catalog = catalog
+
+        return EdgeVoiceBrowserDialog(
+            worker=self._worker,
+            config_dir=self._config_dir,
+            current_voices=self._edge_voices,
+            tts_settings_provider=lambda: self._config.tts.normalized(),
+            on_voices_changed=self._on_edge_voices_updated,
+            initial_catalog=self._edge_catalog,
+            on_catalog_loaded=_on_catalog_loaded,
+            parent=self,
+        )
+
+    def _open_edge_voice_browser(self) -> None:
+        dialog = self.create_edge_voice_browser()
+        dialog.exec()
+
+    def _on_edge_voices_updated(
+        self, voices: list[EdgeVoiceEntry], select_voice_id: str | None
+    ) -> None:
+        self._edge_voices = list(voices)
+        if select_voice_id:
+            self._config.tts.edge_voice_id = select_voice_id
+        elif not any(v.id == self._config.tts.edge_voice_id for v in self._edge_voices):
+            self._config.tts.edge_voice_id = (
+                self._edge_voices[0].id if self._edge_voices else DEFAULT_EDGE_VOICE_ID
+            )
+        if self._config.tts.engine == "edge":
+            self._repopulate_voice_combo()
+        self._schedule_save_config()
+
     def _on_ocr_setting_changed(self) -> None:
         if self._updating_ui:
             return
@@ -1757,7 +1927,12 @@ class MainWindow(QMainWindow):
         if self._updating_ui:
             return
         tts = self._config.tts
-        tts.voice_id = str(self._combo_voice.currentData() or "")
+        selected_voice = str(self._combo_voice.currentData() or "")
+        if tts.engine == "edge":
+            if selected_voice:
+                tts.edge_voice_id = selected_voice
+        else:
+            tts.voice_id = selected_voice
         tts.rate = self._slider_rate.value() / 100.0
         tts.pitch = self._slider_pitch.value() / 100.0
         tts.volume = self._slider_volume.value() / 100.0
@@ -1779,13 +1954,20 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("OCR 完成，但未辨識到任何文字（可嘗試微調影像濾鏡）")
 
     def _on_tts_started(self, text: str) -> None:
+        self._set_playback_controls(speaking=True, paused=False)
         preview = text.replace("\n", " ")[:24]
         self.statusBar().showMessage(f"正在朗讀：{preview}...")
 
+    def _on_tts_status(self, message: str) -> None:
+        if self._is_speaking and not self._is_paused:
+            self.statusBar().showMessage(message)
+
     def _on_tts_finished(self) -> None:
+        self._set_playback_controls(speaking=False, paused=False)
         self.statusBar().showMessage("朗讀完成")
 
     def _on_worker_error(self, message: str) -> None:
+        self._set_playback_controls(speaking=False, paused=False)
         self.statusBar().showMessage(f"錯誤：{message}")
         if not self.isVisible():
             self._tray.notify("執行發生錯誤", message)
@@ -1801,6 +1983,7 @@ class MainWindow(QMainWindow):
             on_started=lambda t: self._bridge.tts_started.emit(t),
             on_finished=lambda: self._bridge.tts_finished.emit(),
             on_error=lambda err: self._bridge.worker_error.emit(err),
+            on_status=lambda msg: self._bridge.tts_status.emit(msg),
         )
 
     def _test_speak(self) -> None:
@@ -1813,11 +1996,68 @@ class MainWindow(QMainWindow):
             on_started=lambda t: self._bridge.tts_started.emit(t),
             on_finished=lambda: self._bridge.tts_finished.emit(),
             on_error=lambda err: self._bridge.worker_error.emit(err),
+            on_status=lambda msg: self._bridge.tts_status.emit(msg),
         )
+
+    def toggle_pause_speaking(self) -> None:
+        """Pause or resume active TTS playback."""
+        new_paused = self._worker.toggle_pause_speaking()
+        if new_paused is None:
+            self._set_playback_controls(speaking=False, paused=False)
+            return
+        self._set_playback_controls(speaking=True, paused=new_paused)
+        self.statusBar().showMessage("已暫停朗讀" if new_paused else "已繼續朗讀")
 
     def stop_speaking(self) -> None:
         self._worker.stop_speaking()
+        self._set_playback_controls(speaking=False, paused=False)
         self.statusBar().showMessage("已停止朗讀")
+
+    def save_text_to_mp3(self, text: str, dest_path: Path) -> bool:
+        """Export text to an MP3 file via Edge TTS (reusing cache when available)."""
+        content = (text or "").strip()
+        if not content:
+            self.statusBar().showMessage("目前沒有可匯出為 MP3 的文字")
+            return False
+        if self._is_saving_mp3:
+            return False
+        self._is_saving_mp3 = True
+        self._btn_save_mp3.setEnabled(False)
+        self.statusBar().showMessage("正在匯出 MP3...")
+        self._worker.submit_save_mp3(
+            text=content,
+            tts_settings=self._config.tts.normalized(),
+            output_path=dest_path,
+            on_done=lambda saved: self._bridge.mp3_saved.emit(str(saved)),
+            on_error=lambda err: self._bridge.mp3_save_error.emit(err),
+        )
+        return True
+
+    def _save_ocr_mp3_dialog(self) -> None:
+        text = self._txt_ocr_result.toPlainText().strip()
+        if not text:
+            self.statusBar().showMessage("目前沒有可匯出為 MP3 的文字")
+            return
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            "儲存 MP3 語音檔",
+            "edge_tts.mp3",
+            "MP3 音訊檔 (*.mp3)",
+        )
+        if not path:
+            return
+        self.save_text_to_mp3(text, Path(path))
+
+    def _on_mp3_saved(self, saved_path: str) -> None:
+        self._is_saving_mp3 = False
+        self._btn_save_mp3.setEnabled(True)
+        self.statusBar().showMessage(f"已成功儲存 MP3：{Path(saved_path).name}")
+
+    def _on_mp3_save_error(self, error_message: str) -> None:
+        self._is_saving_mp3 = False
+        self._btn_save_mp3.setEnabled(True)
+        self.statusBar().showMessage(f"儲存 MP3 失敗：{error_message}")
+        QMessageBox.warning(self, "儲存 MP3 失敗", error_message)
 
     def _copy_ocr_text(self) -> None:
         text = self._txt_ocr_result.toPlainText()
@@ -1915,6 +2155,15 @@ class MainWindow(QMainWindow):
         self._config.minimize_to_tray = self._chk_min_to_tray.isChecked()
         self._config.start_minimized = self._chk_start_min.isChecked()
         self._schedule_save_config()
+
+    def _update_right_panel_max_width(self) -> None:
+        """Allow user to resize the right tabs panel up to ~40% of the window width."""
+        max_w = max(380, int(self.width() * 0.40))
+        self._right_tabs.setMaximumWidth(max_w)
+
+    def resizeEvent(self, event) -> None:  # type: ignore[override]
+        super().resizeEvent(event)
+        self._update_right_panel_max_width()
 
     def keyPressEvent(self, event: QKeyEvent) -> None:
         if event.key() == Qt.Key.Key_Escape and self._btn_eyedropper.isChecked():
