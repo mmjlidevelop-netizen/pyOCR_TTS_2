@@ -11,6 +11,7 @@ from win_ocr_tts.image_processing import (
     apply_rule_to_precomputed,
     load_color_filter_test_preview,
     process_image,
+    process_image_precomputed,
     sample_pixel_rgb,
 )
 
@@ -156,3 +157,27 @@ def test_sample_pixel_rgb_clamps_out_of_bounds() -> None:
     img = _make_mixed_color_image()
     assert sample_pixel_rgb(img, -10, -5) == (255, 255, 255)
     assert sample_pixel_rgb(img, 999, 999) == (120, 120, 120)
+
+
+def test_process_image_precomputed_matches_process_image_and_is_lazy() -> None:
+    img = _make_mixed_color_image()
+    pre = PrecomputedImageArrays(img)
+    assert pre._luma is None and pre._chroma is None and pre._hsv is None
+
+    rgb_only = ImageFilterSettings(
+        color_rules=[ColorFilterRule.from_rgb((255, 255, 255), mode="rgb")]
+    )
+    out_rgb = process_image_precomputed(pre, rgb_only)
+    assert pre._luma is not None and pre._chroma is not None
+    assert pre._hsv is None  # HSV never computed for RGB-only rules
+    assert np.array_equal(np.asarray(out_rgb), np.asarray(process_image(img, rgb_only)))
+
+    mixed = ImageFilterSettings(
+        color_rules=[
+            ColorFilterRule.from_rgb((255, 255, 255), mode="rgb"),
+            ColorFilterRule.from_rgb((255, 240, 30), mode="hsv"),
+        ]
+    )
+    out_mixed = process_image_precomputed(pre, mixed)
+    assert pre._hsv is not None
+    assert np.array_equal(np.asarray(out_mixed), np.asarray(process_image(img, mixed)))

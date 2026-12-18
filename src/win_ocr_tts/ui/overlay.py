@@ -24,7 +24,7 @@ from ..config import CaptureRegion
 
 def pil_to_qpixmap(image: Image.Image) -> QPixmap:
     """Convert a PIL Image into a self-owned QPixmap."""
-    rgb = image.convert("RGB")
+    rgb = image if image.mode == "RGB" else image.convert("RGB")
     data = rgb.tobytes("raw", "RGB")
     qimg = QImage(
         data,

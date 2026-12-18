@@ -8,6 +8,7 @@ with Qt's main UI thread, and keeps HTTP/TLS connections warm for minimal TTFA.
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import threading
 from collections.abc import Callable
 from pathlib import Path
@@ -15,9 +16,10 @@ from typing import Any
 
 from PIL import Image
 
-from .config import TtsSettings
+from .config import ImageFilterSettings, TtsSettings
 from .edge_tts_engine import EdgeTtsPlayer
 from .edge_voices import fetch_edge_voice_catalog
+from .image_processing import PrecomputedImageArrays, process_image_precomputed
 from .ocr import OcrLanguageInfo, OcrResult, list_ocr_languages, ocr_pil_image_async
 from .tts import VoiceInfo, WinRTTtsPlayer, list_tts_voices
 
@@ -46,6 +48,13 @@ class WinRTWorker:
         self._gen_lock = threading.Lock()
         self._generation = 0
         self._ocr_generation = 0
+        self._filter_generation = 0
+        self._cache_lock = threading.Lock()
+        self._cached_raw_image: Image.Image | None = None
+        self._cached_precomputed: PrecomputedImageArrays | None = None
+        self._filter_executor = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="FilterWorker"
+        )
 
     def start(self) -> None:
         if self._thread is not None and self._thread.is_alive():
@@ -94,6 +103,10 @@ class WinRTWorker:
             self._thread.join(timeout=3.0)
             self._thread = None
         self._loop = None
+        self._filter_executor.shutdown(wait=False)
+        with self._cache_lock:
+            self._cached_raw_image = None
+            self._cached_precomputed = None
 
     def _next_generation(self) -> int:
         with self._gen_lock:
@@ -112,6 +125,85 @@ class WinRTWorker:
     def _is_current_ocr(self, gen: int) -> bool:
         with self._gen_lock:
             return gen == self._ocr_generation
+
+    def _next_filter_generation(self) -> int:
+        with self._gen_lock:
+            self._filter_generation += 1
+            return self._filter_generation
+
+    def _is_current_filter(self, gen: int) -> bool:
+        with self._gen_lock:
+            return gen == self._filter_generation
+
+    def _get_or_build_precomputed(
+        self, raw_image: Image.Image
+    ) -> PrecomputedImageArrays:
+        with self._cache_lock:
+            if (
+                self._cached_raw_image is raw_image
+                and self._cached_precomputed is not None
+            ):
+                return self._cached_precomputed
+        built = PrecomputedImageArrays(raw_image)
+        with self._cache_lock:
+            self._cached_raw_image = raw_image
+            self._cached_precomputed = built
+        return built
+
+    def submit_filter_and_ocr(
+        self,
+        raw_image: Image.Image,
+        filter_settings: ImageFilterSettings,
+        ocr_language: str,
+        clean_cjk_spaces: bool,
+        *,
+        run_ocr: bool = True,
+        on_preview_done: Callable[[Image.Image], None] | None = None,
+        on_ocr_done: Callable[[OcrResult], None] | None = None,
+        on_error: Callable[[str], None] | None = None,
+    ) -> None:
+        """Apply image filter off the GUI thread (using cached arrays) and optionally run silent OCR."""
+        self._ensure_started()
+        filter_snapshot = filter_settings.normalized()
+        filter_gen = self._next_filter_generation()
+        ocr_gen = self._next_ocr_generation() if run_ocr else None
+
+        def _compute_filtered() -> Image.Image:
+            pre = self._get_or_build_precomputed(raw_image)
+            return process_image_precomputed(pre, filter_snapshot)
+
+        async def _task() -> None:
+            try:
+                # Skip compute immediately if already superseded before starting
+                if not self._is_current_filter(filter_gen) and (
+                    ocr_gen is None or not self._is_current_ocr(ocr_gen)
+                ):
+                    return
+                loop = asyncio.get_running_loop()
+                processed = await loop.run_in_executor(
+                    self._filter_executor, _compute_filtered
+                )
+                if self._is_current_filter(filter_gen) and on_preview_done is not None:
+                    on_preview_done(processed)
+
+                if run_ocr and ocr_gen is not None and self._is_current_ocr(ocr_gen):
+                    result = await ocr_pil_image_async(
+                        image=processed,
+                        language=ocr_language or None,
+                        clean_cjk_spaces=clean_cjk_spaces,
+                        winrt_modules=self._ocr_modules,
+                    )
+                    if self._is_current_ocr(ocr_gen) and on_ocr_done is not None:
+                        on_ocr_done(result)
+            except Exception as exc:
+                is_active = self._is_current_filter(filter_gen) or (
+                    ocr_gen is not None and self._is_current_ocr(ocr_gen)
+                )
+                if on_error is not None and is_active:
+                    on_error(str(exc))
+
+        assert self._loop is not None
+        asyncio.run_coroutine_threadsafe(_task(), self._loop)
 
     def _stop_all_players(self) -> None:
         self._player.stop()

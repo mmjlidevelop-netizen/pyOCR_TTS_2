@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import Qt, Signal
+from typing import Callable
+
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QCloseEvent, QColor, QKeyEvent, QPixmap
 from PySide6.QtWidgets import (
     QColorDialog,
@@ -39,7 +41,8 @@ class ColorRuleEditorWindow(QDialog):
     MINI_PREVIEW_W = 368
     MINI_PREVIEW_H = 207
 
-    rule_changed = Signal(str)
+    rule_changed = Signal(str, bool)
+    rule_scrub_finished = Signal(str)
     eyedropper_requested = Signal(str)
     window_closed = Signal(str)
 
@@ -51,6 +54,7 @@ class ColorRuleEditorWindow(QDialog):
         super().__init__(parent, Qt.WindowType.Window)
         self._rule = rule
         self._updating_ui = False
+        self._is_scrubbing = False
         self._show_before = False
         self._precomputed: PrecomputedImageArrays | None = (
             load_color_filter_test_preview(self.MINI_PREVIEW_W, self.MINI_PREVIEW_H)
@@ -60,6 +64,11 @@ class ColorRuleEditorWindow(QDialog):
             if self._precomputed is not None
             else None
         )
+
+        self._mini_preview_timer = QTimer(self)
+        self._mini_preview_timer.setSingleShot(True)
+        self._mini_preview_timer.setInterval(16)
+        self._mini_preview_timer.timeout.connect(self._refresh_mini_preview)
 
         self.setModal(False)
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
@@ -72,6 +81,27 @@ class ColorRuleEditorWindow(QDialog):
     @property
     def rule_id(self) -> str:
         return self._rule.id
+
+    def _make_scrub_label(
+        self,
+        text: str,
+        target: ScrubSpinBox,
+        *,
+        on_double_click: Callable[[], None] | None = None,
+    ) -> ScrubLabel:
+        lbl = ScrubLabel(text, target, on_double_click=on_double_click)
+        lbl.scrub_started.connect(self._on_scrub_started)
+        lbl.scrub_finished.connect(self._on_scrub_finished)
+        return lbl
+
+    def _on_scrub_started(self) -> None:
+        self._is_scrubbing = True
+
+    def _on_scrub_finished(self) -> None:
+        self._is_scrubbing = False
+        self._mini_preview_timer.stop()
+        self._refresh_mini_preview()
+        self.rule_scrub_finished.emit(self._rule.id)
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
@@ -216,7 +246,7 @@ class ColorRuleEditorWindow(QDialog):
         r_tol_row = QHBoxLayout()
         r_tol_row.setSpacing(6)
         r_tol_row.addWidget(
-            ScrubLabel(
+            self._make_scrub_label(
                 "色彩容差",
                 self._spin_rgb_tol,
                 on_double_click=lambda: self._spin_rgb_tol.setValue(45),
@@ -233,7 +263,7 @@ class ColorRuleEditorWindow(QDialog):
         r_b_row = QHBoxLayout()
         r_b_row.setSpacing(6)
         r_b_row.addWidget(
-            ScrubLabel(
+            self._make_scrub_label(
                 "亮度最小",
                 self._spin_rgb_min_b,
                 on_double_click=lambda: self._spin_rgb_min_b.setValue(0),
@@ -244,7 +274,7 @@ class ColorRuleEditorWindow(QDialog):
         r_b_tilde.setStyleSheet("border: none; background: transparent; color: #94a3b8;")
         r_b_row.addWidget(r_b_tilde)
         r_b_row.addWidget(
-            ScrubLabel(
+            self._make_scrub_label(
                 "最大",
                 self._spin_rgb_max_b,
                 on_double_click=lambda: self._spin_rgb_max_b.setValue(255),
@@ -261,7 +291,7 @@ class ColorRuleEditorWindow(QDialog):
         r_s_row = QHBoxLayout()
         r_s_row.setSpacing(6)
         r_s_row.addWidget(
-            ScrubLabel(
+            self._make_scrub_label(
                 "彩度最小",
                 self._spin_rgb_min_s,
                 on_double_click=lambda: self._spin_rgb_min_s.setValue(0),
@@ -272,7 +302,7 @@ class ColorRuleEditorWindow(QDialog):
         r_s_tilde.setStyleSheet("border: none; background: transparent; color: #94a3b8;")
         r_s_row.addWidget(r_s_tilde)
         r_s_row.addWidget(
-            ScrubLabel(
+            self._make_scrub_label(
                 "最大",
                 self._spin_rgb_max_s,
                 on_double_click=lambda: self._spin_rgb_max_s.setValue(255),
@@ -316,7 +346,7 @@ class ColorRuleEditorWindow(QDialog):
         h_row = QHBoxLayout()
         h_row.setSpacing(6)
         h_row.addWidget(
-            ScrubLabel(
+            self._make_scrub_label(
                 "色相容差 ±",
                 self._spin_hsv_hue,
                 on_double_click=self._on_reset_clicked,
@@ -333,7 +363,7 @@ class ColorRuleEditorWindow(QDialog):
         hs_row = QHBoxLayout()
         hs_row.setSpacing(6)
         hs_row.addWidget(
-            ScrubLabel(
+            self._make_scrub_label(
                 "飽和最小",
                 self._spin_hsv_min_s,
                 on_double_click=lambda: self._spin_hsv_min_s.setValue(0),
@@ -344,7 +374,7 @@ class ColorRuleEditorWindow(QDialog):
         hs_tilde.setStyleSheet("border: none; background: transparent; color: #94a3b8;")
         hs_row.addWidget(hs_tilde)
         hs_row.addWidget(
-            ScrubLabel(
+            self._make_scrub_label(
                 "最大",
                 self._spin_hsv_max_s,
                 on_double_click=lambda: self._spin_hsv_max_s.setValue(100),
@@ -361,7 +391,7 @@ class ColorRuleEditorWindow(QDialog):
         hv_row = QHBoxLayout()
         hv_row.setSpacing(6)
         hv_row.addWidget(
-            ScrubLabel(
+            self._make_scrub_label(
                 "明度最小",
                 self._spin_hsv_min_v,
                 on_double_click=lambda: self._spin_hsv_min_v.setValue(0),
@@ -372,7 +402,7 @@ class ColorRuleEditorWindow(QDialog):
         hv_tilde.setStyleSheet("border: none; background: transparent; color: #94a3b8;")
         hv_row.addWidget(hv_tilde)
         hv_row.addWidget(
-            ScrubLabel(
+            self._make_scrub_label(
                 "最大",
                 self._spin_hsv_max_v,
                 on_double_click=lambda: self._spin_hsv_max_v.setValue(100),
@@ -490,7 +520,7 @@ class ColorRuleEditorWindow(QDialog):
         self._rule.rgb = new_rgb
         self._rule.reset_hsv_defaults()
         self.sync_from_rule(self._rule)
-        self.rule_changed.emit(self._rule.id)
+        self.rule_changed.emit(self._rule.id, False)
 
     def _apply_enabled_button_style(self, enabled: bool) -> None:
         if enabled:
@@ -513,7 +543,7 @@ class ColorRuleEditorWindow(QDialog):
         if self._updating_ui:
             return
         self._rule.enabled = bool(checked)
-        self.rule_changed.emit(self._rule.id)
+        self.rule_changed.emit(self._rule.id, False)
 
     def _set_rule_mode(self, mode: str) -> None:
         if self._updating_ui:
@@ -524,7 +554,15 @@ class ColorRuleEditorWindow(QDialog):
             return
         self._rule.mode = clean_mode
         self.sync_from_rule(self._rule)
-        self.rule_changed.emit(self._rule.id)
+        self.rule_changed.emit(self._rule.id, False)
+
+    def _schedule_mini_preview(self) -> None:
+        if self._is_scrubbing:
+            if not self._mini_preview_timer.isActive():
+                self._mini_preview_timer.start()
+        else:
+            self._mini_preview_timer.stop()
+            self._refresh_mini_preview()
 
     def _on_rgb_changed(self, source: str) -> None:
         if self._updating_ui:
@@ -557,8 +595,8 @@ class ColorRuleEditorWindow(QDialog):
         finally:
             self._updating_ui = False
 
-        self._refresh_mini_preview()
-        self.rule_changed.emit(self._rule.id)
+        self._schedule_mini_preview()
+        self.rule_changed.emit(self._rule.id, self._is_scrubbing)
 
     def _on_hsv_changed(self, source: str) -> None:
         if self._updating_ui:
@@ -592,8 +630,8 @@ class ColorRuleEditorWindow(QDialog):
         finally:
             self._updating_ui = False
 
-        self._refresh_mini_preview()
-        self.rule_changed.emit(self._rule.id)
+        self._schedule_mini_preview()
+        self.rule_changed.emit(self._rule.id, self._is_scrubbing)
 
     def _on_reset_clicked(self) -> None:
         if self._rule.mode == "hsv":
@@ -601,7 +639,7 @@ class ColorRuleEditorWindow(QDialog):
         else:
             self._rule.reset_rgb_defaults()
         self.sync_from_rule(self._rule)
-        self.rule_changed.emit(self._rule.id)
+        self.rule_changed.emit(self._rule.id, False)
 
     def keyPressEvent(self, event: QKeyEvent) -> None:
         if event.key() == Qt.Key.Key_Alt and not event.isAutoRepeat():
@@ -611,5 +649,9 @@ class ColorRuleEditorWindow(QDialog):
         super().keyPressEvent(event)
 
     def closeEvent(self, event: QCloseEvent) -> None:
+        self._mini_preview_timer.stop()
+        if self._is_scrubbing:
+            self._is_scrubbing = False
+            self.rule_scrub_finished.emit(self._rule.id)
         self.window_closed.emit(self._rule.id)
         super().closeEvent(event)

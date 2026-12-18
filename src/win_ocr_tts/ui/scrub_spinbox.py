@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Callable
 
-from PySide6.QtCore import QEvent, Qt
+from PySide6.QtCore import QEvent, Qt, Signal
 from PySide6.QtGui import QMouseEvent, QWheelEvent
 from PySide6.QtWidgets import QAbstractSpinBox, QLabel, QSpinBox, QWidget
 
@@ -76,6 +76,9 @@ class ScrubSpinBox(QSpinBox):
 class ScrubLabel(QLabel):
     """Draggable parameter label (Blender/Photoshop-style drag-to-scrub)."""
 
+    scrub_started = Signal()
+    scrub_finished = Signal()
+
     def __init__(
         self,
         text: str,
@@ -92,6 +95,7 @@ class ScrubLabel(QLabel):
         self._fast_multiplier = max(1, int(fast_multiplier))
         self._on_double_click = on_double_click
         self._dragging = False
+        self._drag_moved = False
         self._drag_start_x = 0.0
         self._drag_start_val = 0
 
@@ -107,6 +111,7 @@ class ScrubLabel(QLabel):
     def mousePressEvent(self, event: QMouseEvent) -> None:
         if event.button() == Qt.MouseButton.LeftButton and self._target.isEnabled():
             self._dragging = True
+            self._drag_moved = False
             self._drag_start_x = event.globalPosition().x()
             self._drag_start_val = self._target.value()
             event.accept()
@@ -127,6 +132,9 @@ class ScrubLabel(QLabel):
                 min(self._target.maximum(), self._drag_start_val + steps * mult),
             )
             if new_val != self._target.value():
+                if not self._drag_moved:
+                    self._drag_moved = True
+                    self.scrub_started.emit()
                 self._target.setValue(new_val)
             event.accept()
             return
@@ -135,6 +143,10 @@ class ScrubLabel(QLabel):
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
         if event.button() == Qt.MouseButton.LeftButton and self._dragging:
             self._dragging = False
+            was_moved = self._drag_moved
+            self._drag_moved = False
+            if was_moved:
+                self.scrub_finished.emit()
             event.accept()
             return
         super().mouseReleaseEvent(event)
@@ -146,6 +158,7 @@ class ScrubLabel(QLabel):
             and self._on_double_click is not None
         ):
             self._dragging = False
+            self._drag_moved = False
             self._on_double_click()
             event.accept()
             return

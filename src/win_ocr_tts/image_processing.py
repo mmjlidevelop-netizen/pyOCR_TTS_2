@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import threading
 from functools import lru_cache
 from importlib import resources
 
@@ -44,38 +44,64 @@ def rgb_array_to_hsv(
     return h_deg, s_pct, v_pct
 
 
-@dataclass(frozen=True)
 class PrecomputedImageArrays:
-    """Cached RGB + derived luma/chroma/HSV arrays for instant single-rule preview."""
+    """Thread-safe lazy cache of RGB + derived luma/chroma/HSV arrays for fast filtering."""
 
-    pil_image: Image.Image
-    arr: np.ndarray
-    luma: np.ndarray
-    chroma: np.ndarray
-    h_deg: np.ndarray
-    s_pct: np.ndarray
-    v_pct: np.ndarray
+    def __init__(self, image: Image.Image) -> None:
+        rgb = image if image.mode == "RGB" else image.convert("RGB")
+        self.pil_image = rgb
+        self.arr = np.asarray(rgb, dtype=np.int32)
+        self._lock = threading.Lock()
+        self._luma: np.ndarray | None = None
+        self._chroma: np.ndarray | None = None
+        self._hsv: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None
 
     @classmethod
     def from_image(cls, image: Image.Image) -> PrecomputedImageArrays:
-        rgb = image.convert("RGB")
-        arr = np.asarray(rgb, dtype=np.int32)
-        max_c = arr.max(axis=2)
-        min_c = arr.min(axis=2)
-        chroma = max_c - min_c
-        luma = (
-            299 * arr[:, :, 0] + 587 * arr[:, :, 1] + 114 * arr[:, :, 2] + 500
-        ) // 1000
-        h_deg, s_pct, v_pct = rgb_array_to_hsv(arr)
-        return cls(
-            pil_image=rgb,
-            arr=arr,
-            luma=luma,
-            chroma=chroma,
-            h_deg=h_deg,
-            s_pct=s_pct,
-            v_pct=v_pct,
-        )
+        return cls(image)
+
+    def _ensure_rgb_derived(self) -> tuple[np.ndarray, np.ndarray]:
+        if self._luma is None or self._chroma is None:
+            with self._lock:
+                if self._luma is None or self._chroma is None:
+                    max_c = self.arr.max(axis=2)
+                    min_c = self.arr.min(axis=2)
+                    self._chroma = max_c - min_c
+                    self._luma = (
+                        299 * self.arr[:, :, 0]
+                        + 587 * self.arr[:, :, 1]
+                        + 114 * self.arr[:, :, 2]
+                        + 500
+                    ) // 1000
+        assert self._luma is not None and self._chroma is not None
+        return self._luma, self._chroma
+
+    def _ensure_hsv(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        if self._hsv is None:
+            with self._lock:
+                if self._hsv is None:
+                    self._hsv = rgb_array_to_hsv(self.arr)
+        return self._hsv
+
+    @property
+    def luma(self) -> np.ndarray:
+        return self._ensure_rgb_derived()[0]
+
+    @property
+    def chroma(self) -> np.ndarray:
+        return self._ensure_rgb_derived()[1]
+
+    @property
+    def h_deg(self) -> np.ndarray:
+        return self._ensure_hsv()[0]
+
+    @property
+    def s_pct(self) -> np.ndarray:
+        return self._ensure_hsv()[1]
+
+    @property
+    def v_pct(self) -> np.ndarray:
+        return self._ensure_hsv()[2]
 
 
 def _compute_rgb_rule_mask(
@@ -163,6 +189,43 @@ def load_color_filter_test_preview(
         return None
 
 
+def process_image_precomputed(
+    precomputed: PrecomputedImageArrays,
+    settings: ImageFilterSettings,
+) -> Image.Image:
+    """Apply enabled RGB/HSV rules using cached PrecomputedImageArrays (fast repeat runs)."""
+    normalized = settings.normalized()
+    active_rules = [rule for rule in normalized.color_rules if rule.enabled]
+    if not active_rules:
+        return precomputed.pil_image.copy()
+
+    arr = precomputed.arr
+    text_mask = np.zeros(arr.shape[:2], dtype=bool)
+
+    has_rgb = any(rule.mode == "rgb" for rule in active_rules)
+    has_hsv = any(rule.mode == "hsv" for rule in active_rules)
+
+    luma = chroma = None
+    if has_rgb:
+        luma, chroma = precomputed._ensure_rgb_derived()
+
+    h_deg = s_pct = v_pct = None
+    if has_hsv:
+        h_deg, s_pct, v_pct = precomputed._ensure_hsv()
+
+    for rule in active_rules:
+        if rule.mode == "hsv":
+            assert h_deg is not None and s_pct is not None and v_pct is not None
+            text_mask |= _compute_hsv_rule_mask(h_deg, s_pct, v_pct, rule)
+        else:
+            assert luma is not None and chroma is not None
+            text_mask |= _compute_rgb_rule_mask(arr, luma, chroma, rule)
+
+    out = np.full(arr.shape, 255, dtype=np.uint8)
+    out[text_mask] = 0
+    return Image.fromarray(out, mode="RGB")
+
+
 def process_image(image: Image.Image, settings: ImageFilterSettings) -> Image.Image:
     """Apply enabled custom RGB/HSV color filter rules to a screenshot before OCR.
 
@@ -173,43 +236,11 @@ def process_image(image: Image.Image, settings: ImageFilterSettings) -> Image.Im
       text (0) on a pure white background (255) for optimal Windows OCR accuracy.
     """
     normalized = settings.normalized()
-    rgb = image.convert("RGB")
-
+    rgb = image if image.mode == "RGB" else image.convert("RGB")
     active_rules = [rule for rule in normalized.color_rules if rule.enabled]
     if not active_rules:
         return rgb.copy()
-
-    arr = np.asarray(rgb, dtype=np.int32)
-    text_mask = np.zeros(arr.shape[:2], dtype=bool)
-
-    has_rgb = any(rule.mode == "rgb" for rule in active_rules)
-    has_hsv = any(rule.mode == "hsv" for rule in active_rules)
-
-    luma = chroma = None
-    if has_rgb:
-        max_c = arr.max(axis=2)
-        min_c = arr.min(axis=2)
-        chroma = max_c - min_c
-        luma = (
-            299 * arr[:, :, 0] + 587 * arr[:, :, 1] + 114 * arr[:, :, 2] + 500
-        ) // 1000
-
-    h_deg = s_pct = v_pct = None
-    if has_hsv:
-        h_deg, s_pct, v_pct = rgb_array_to_hsv(arr)
-
-    for rule in active_rules:
-        if rule.mode == "hsv":
-            assert h_deg is not None and s_pct is not None and v_pct is not None
-            text_mask |= _compute_hsv_rule_mask(h_deg, s_pct, v_pct, rule)
-        else:
-            assert luma is not None and chroma is not None
-            text_mask |= _compute_rgb_rule_mask(arr, luma, chroma, rule)
-
-    # Pure white background (255) with crisp black text (0) for Windows OCR.
-    out = np.full(arr.shape, 255, dtype=np.uint8)
-    out[text_mask] = 0
-    return Image.fromarray(out, mode="RGB")
+    return process_image_precomputed(PrecomputedImageArrays(rgb), normalized)
 
 
 def sample_pixel_rgb(image: Image.Image, x: int, y: int) -> tuple[int, int, int]:

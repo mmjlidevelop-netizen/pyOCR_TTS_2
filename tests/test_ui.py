@@ -31,6 +31,7 @@ from win_ocr_tts.config import (
 from win_ocr_tts.hotkeys import GlobalHotkeyManager
 from win_ocr_tts.ui.color_pill import ColorPillWidget
 from win_ocr_tts.ui.main_window import MainWindow
+from win_ocr_tts.ui.scrub_spinbox import ScrubLabel
 from win_ocr_tts.ui.tray import TrayController, create_app_icon
 from win_ocr_tts.worker import WinRTWorker
 
@@ -318,6 +319,81 @@ def test_main_window_unified_filter_pills_multi_editor_hover_debounced_ocr_and_c
         assert win._btn_toggle_all_colors.text() == "停用"
         assert "#eab308" in win._btn_toggle_all_colors.styleSheet()
         assert editor1._chk_enabled.isChecked() is True
+
+        # 9c. Test ScrubLabel drag throttling (periodic tick + immediate mouse-up commit, no TTS)
+        win._drag_throttle_timer.setInterval(80)
+        win._txt_ocr_result.clear()
+        tts_records.clear()
+        scrub_labels = editor1.findChildren(ScrubLabel)
+        tol_label = next(lbl for lbl in scrub_labels if lbl._target is editor1._spin_rgb_tol)
+        start_tol = editor1._spin_rgb_tol.value()
+
+        # Press and drag right by 30px (+10 units)
+        tol_label.mousePressEvent(
+            QMouseEvent(
+                QEvent.Type.MouseButtonPress,
+                QPointF(5, 5),
+                QPointF(100, 100),
+                Qt.MouseButton.LeftButton,
+                Qt.MouseButton.LeftButton,
+                Qt.KeyboardModifier.NoModifier,
+            )
+        )
+        tol_label.mouseMoveEvent(
+            QMouseEvent(
+                QEvent.Type.MouseMove,
+                QPointF(35, 5),
+                QPointF(130, 100),
+                Qt.MouseButton.NoButton,
+                Qt.MouseButton.LeftButton,
+                Qt.KeyboardModifier.NoModifier,
+            )
+        )
+        assert editor1._spin_rgb_tol.value() == min(255, start_tol + 10)
+        assert editor1._is_scrubbing is True
+        assert win._drag_throttle_timer.isActive()
+        assert win._drag_dirty is True
+
+        # Wait for periodic drag tick -> runs silent OCR while still dragging
+        for _ in range(100):
+            qapp.processEvents()
+            if win._txt_ocr_result.toPlainText().strip():
+                break
+            time.sleep(0.02)
+        assert win._txt_ocr_result.toPlainText().strip() == "即時辨識結果"
+        assert tts_records == {}
+
+        # Drag further and release mouse -> stops throttle timer and triggers final silent OCR
+        win._txt_ocr_result.clear()
+        tol_label.mouseMoveEvent(
+            QMouseEvent(
+                QEvent.Type.MouseMove,
+                QPointF(50, 5),
+                QPointF(145, 100),
+                Qt.MouseButton.NoButton,
+                Qt.MouseButton.LeftButton,
+                Qt.KeyboardModifier.NoModifier,
+            )
+        )
+        tol_label.mouseReleaseEvent(
+            QMouseEvent(
+                QEvent.Type.MouseButtonRelease,
+                QPointF(50, 5),
+                QPointF(145, 100),
+                Qt.MouseButton.LeftButton,
+                Qt.MouseButton.NoButton,
+                Qt.KeyboardModifier.NoModifier,
+            )
+        )
+        assert editor1._is_scrubbing is False
+        assert not win._drag_throttle_timer.isActive()
+        for _ in range(100):
+            qapp.processEvents()
+            if win._txt_ocr_result.toPlainText().strip():
+                break
+            time.sleep(0.02)
+        assert win._txt_ocr_result.toPlainText().strip() == "即時辨識結果"
+        assert tts_records == {}
 
         # 10. Tray Pause & Resume hotkeys actions
         assert tray._act_pause_hotkeys.isEnabled()

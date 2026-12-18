@@ -277,6 +277,7 @@ class _WorkerSignalBridge(QObject):
     """Marshals background WinRTWorker callbacks safely onto the Qt main thread."""
 
     capabilities_loaded = Signal(object, object)
+    preview_ready = Signal(object, object)
     ocr_finished = Signal(object)
     tts_started = Signal(str)
     tts_status = Signal(str)
@@ -540,6 +541,8 @@ class ImagePreviewWidget(QLabel):
 class MainWindow(QMainWindow):
     """Main desktop UI for configuring OCR/TTS/filters/hotkeys and running captures."""
 
+    DRAG_LIVE_UPDATE_INTERVAL_MS = 500
+
     def __init__(
         self,
         config: AppConfig,
@@ -585,6 +588,7 @@ class MainWindow(QMainWindow):
 
         self._bridge = _WorkerSignalBridge(self)
         self._bridge.capabilities_loaded.connect(self._on_capabilities_loaded)
+        self._bridge.preview_ready.connect(self._on_async_preview_ready)
         self._bridge.ocr_finished.connect(self._on_ocr_finished)
         self._bridge.tts_started.connect(self._on_tts_started)
         self._bridge.tts_status.connect(self._on_tts_status)
@@ -598,10 +602,18 @@ class MainWindow(QMainWindow):
         self._save_timer.setInterval(300)
         self._save_timer.timeout.connect(self._persist_config_now)
 
+        self._drag_dirty = False
+        self._drag_throttle_timer = QTimer(self)
+        self._drag_throttle_timer.setSingleShot(False)
+        self._drag_throttle_timer.setInterval(self.DRAG_LIVE_UPDATE_INTERVAL_MS)
+        self._drag_throttle_timer.timeout.connect(self._on_drag_throttle_tick)
+
         self._preview_debounce_timer = QTimer(self)
         self._preview_debounce_timer.setSingleShot(True)
-        self._preview_debounce_timer.setInterval(30)
-        self._preview_debounce_timer.timeout.connect(self._refresh_filtered_preview)
+        self._preview_debounce_timer.setInterval(100)
+        self._preview_debounce_timer.timeout.connect(
+            lambda: self._submit_async_filter(run_ocr=False)
+        )
 
         self._ocr_debounce_timer = QTimer(self)
         self._ocr_debounce_timer.setSingleShot(True)
@@ -1355,27 +1367,58 @@ class MainWindow(QMainWindow):
             return None
         return self._config.image_filter.color_rules[idx]
 
+    def _submit_async_filter(self, *, run_ocr: bool) -> None:
+        """Apply filter off the GUI thread (using cached arrays) and optionally run silent OCR."""
+        if self._raw_image is None:
+            self._processed_image = None
+            self._preview_processed.set_pil_image(None)
+            return
+        raw_ref = self._raw_image
+        if run_ocr:
+            self.statusBar().showMessage("正在套用濾鏡並執行 Windows 原生 OCR 辨識...")
+        self._worker.submit_filter_and_ocr(
+            raw_image=raw_ref,
+            filter_settings=self._config.image_filter,
+            ocr_language=self._config.ocr_language,
+            clean_cjk_spaces=self._config.clean_cjk_spaces,
+            run_ocr=run_ocr,
+            on_preview_done=lambda proc, ref=raw_ref: self._bridge.preview_ready.emit(
+                ref, proc
+            ),
+            on_ocr_done=lambda res: self._bridge.ocr_finished.emit(res),
+            on_error=lambda err: self._bridge.worker_error.emit(err),
+        )
+
+    def _on_async_preview_ready(self, raw_ref: object, processed: object) -> None:
+        if raw_ref is not self._raw_image or not isinstance(processed, Image.Image):
+            return
+        self._processed_image = processed
+        self._preview_processed.set_pil_image(processed)
+
     def _schedule_filter_update(self, *, immediate_preview: bool = False) -> None:
-        """Update filtered preview (immediate or 30ms coalesced) and debounce silent OCR."""
+        """Schedule off-thread preview update and debounced silent OCR."""
         if immediate_preview:
             self._preview_debounce_timer.stop()
-            self._refresh_filtered_preview()
+            self._submit_async_filter(run_ocr=False)
         else:
             self._preview_debounce_timer.start()
         self._ocr_debounce_timer.start()
         self._schedule_save_config()
 
     def _run_debounced_silent_ocr(self) -> None:
-        """Run OCR on the latest filtered preview without triggering TTS."""
+        """Run off-thread filter + silent OCR without triggering TTS."""
         if self._raw_image is None:
             return
-        if self._preview_debounce_timer.isActive():
-            self._preview_debounce_timer.stop()
-            self._refresh_filtered_preview()
-        if self._processed_image is None:
-            self._refresh_filtered_preview()
-        if self._processed_image is not None:
-            self._submit_ocr_pipeline(self._processed_image, speak_after=False)
+        self._preview_debounce_timer.stop()
+        self._submit_async_filter(run_ocr=True)
+
+    def _on_drag_throttle_tick(self) -> None:
+        """Periodically update AFTER preview + silent OCR while the user is scrubbing."""
+        if not self._drag_dirty:
+            self._drag_throttle_timer.stop()
+            return
+        self._drag_dirty = False
+        self._submit_async_filter(run_ocr=True)
 
     def _update_color_count_label(self) -> None:
         rules = self._config.image_filter.color_rules
@@ -1617,6 +1660,7 @@ class MainWindow(QMainWindow):
 
         editor = ColorRuleEditorWindow(rule, parent=self)
         editor.rule_changed.connect(self._on_editor_rule_changed)
+        editor.rule_scrub_finished.connect(self._on_editor_scrub_finished)
         editor.eyedropper_requested.connect(self._start_eyedropper_replace_rule)
         editor.window_closed.connect(self._on_editor_window_closed)
 
@@ -1632,9 +1676,28 @@ class MainWindow(QMainWindow):
         editor.activateWindow()
         return editor
 
-    def _on_editor_rule_changed(self, rule_id: str) -> None:
+    def _on_editor_rule_changed(self, rule_id: str, is_scrubbing: bool) -> None:
         self._refresh_single_pill(rule_id)
+        if is_scrubbing:
+            self._drag_dirty = True
+            self._preview_debounce_timer.stop()
+            self._ocr_debounce_timer.stop()
+            if not self._drag_throttle_timer.isActive():
+                self._drag_throttle_timer.start()
+            return
+        self._drag_throttle_timer.stop()
+        self._drag_dirty = False
         self._schedule_filter_update(immediate_preview=False)
+
+    def _on_editor_scrub_finished(self, rule_id: str) -> None:
+        """Immediately refresh AFTER preview + silent OCR when mouse is released."""
+        self._drag_throttle_timer.stop()
+        self._drag_dirty = False
+        self._preview_debounce_timer.stop()
+        self._ocr_debounce_timer.stop()
+        self._refresh_single_pill(rule_id)
+        self._submit_async_filter(run_ocr=True)
+        self._schedule_save_config()
 
     def _on_editor_window_closed(self, rule_id: str) -> None:
         self._open_editors.pop(rule_id, None)
@@ -2425,6 +2488,7 @@ class MainWindow(QMainWindow):
     def quit_application(self) -> None:
         self._force_quit = True
         self._hide_hover_preview()
+        self._drag_throttle_timer.stop()
         self._preview_debounce_timer.stop()
         self._ocr_debounce_timer.stop()
         self._close_all_color_editors()
