@@ -782,7 +782,7 @@ class MainWindow(QMainWindow):
         fg_layout.addWidget(self._pills_scroll)
 
         pill_hint = QLabel(
-            "提示：雙擊編輯（可多開）｜中鍵啟用/停用｜右鍵選單（複製/移除）｜懸停預覽（按 Alt 切換 Before/After）"
+            "提示：左鍵點擊編輯（可多開）｜中鍵啟用/停用｜右鍵選單（複製/移除）｜懸停預覽（按 Alt 切換 Before/After）"
         )
         pill_hint.setObjectName("hintLabel")
         pill_hint.setStyleSheet("color: #94a3b8; font-size: 11px;")

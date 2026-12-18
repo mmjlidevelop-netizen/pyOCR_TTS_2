@@ -253,14 +253,11 @@ class ColorPillWidget(QFrame):
     def _on_context_menu(self, pos: QPoint) -> None:
         self.context_menu_requested.emit(self._rule_id, self.mapToGlobal(pos))
 
-    def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
+    def mousePressEvent(self, event: QMouseEvent) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
             self.edit_requested.emit(self._rule_id)
             event.accept()
             return
-        super().mouseDoubleClickEvent(event)
-
-    def mousePressEvent(self, event: QMouseEvent) -> None:
         if event.button() == Qt.MouseButton.MiddleButton:
             self.toggle_enabled_requested.emit(self._rule_id)
             event.accept()
@@ -339,7 +336,7 @@ class ColorFilterHoverPopup(QFrame):
         self.setFixedWidth(self.PREVIEW_W + 18)
 
         self._lbl_footer = QLabel(
-            "雙擊編輯｜中鍵啟用/停用｜右鍵選單｜按一下 Alt 切換 Before / After"
+            "左鍵編輯｜中鍵啟用/停用｜右鍵選單｜按一下 Alt 切換 Before / After"
         )
         self._lbl_footer.setStyleSheet(
             "border: none; background: transparent; color: #94a3b8; font-size: 11px;"

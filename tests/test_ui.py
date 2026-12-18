@@ -241,7 +241,17 @@ def test_main_window_unified_filter_pills_multi_editor_hover_debounced_ocr_and_c
         win._ocr_debounce_timer.setInterval(40)
         win._preview_debounce_timer.setInterval(10)
 
-        editor1 = win.open_color_editor(first_rule.id)
+        # Single left-click on pill opens its modeless editor window
+        left_click = QMouseEvent(
+            QEvent.Type.MouseButtonPress,
+            QPointF(10, 10),
+            QPointF(10, 10),
+            Qt.MouseButton.LeftButton,
+            Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.NoModifier,
+        )
+        win._pill_widgets[first_rule.id].mousePressEvent(left_click)
+        editor1 = win._open_editors.get(first_rule.id)
         editor2 = win.open_color_editor(dup_rule.id)
         assert editor1 is not None and editor2 is not None
         assert editor1 is not editor2
