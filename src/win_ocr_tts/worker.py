@@ -45,6 +45,7 @@ class WinRTWorker:
         self._ready = threading.Event()
         self._gen_lock = threading.Lock()
         self._generation = 0
+        self._ocr_generation = 0
 
     def start(self) -> None:
         if self._thread is not None and self._thread.is_alive():
@@ -102,6 +103,15 @@ class WinRTWorker:
     def _is_current(self, gen: int) -> bool:
         with self._gen_lock:
             return gen == self._generation
+
+    def _next_ocr_generation(self) -> int:
+        with self._gen_lock:
+            self._ocr_generation += 1
+            return self._ocr_generation
+
+    def _is_current_ocr(self, gen: int) -> bool:
+        with self._gen_lock:
+            return gen == self._ocr_generation
 
     def _stop_all_players(self) -> None:
         self._player.stop()
@@ -178,9 +188,12 @@ class WinRTWorker:
     ) -> None:
         """Run OCR on the given PIL image and optionally speak the result ASAP."""
         self._ensure_started()
-        gen = self._next_generation()
-        if speak_after and tts_settings.interrupt_previous:
-            self._stop_all_players()
+        ocr_gen = self._next_ocr_generation()
+        tts_gen: int | None = None
+        if speak_after:
+            tts_gen = self._next_generation()
+            if tts_settings.interrupt_previous:
+                self._stop_all_players()
 
         async def _task() -> None:
             try:
@@ -190,23 +203,31 @@ class WinRTWorker:
                     clean_cjk_spaces=clean_cjk_spaces,
                     winrt_modules=self._ocr_modules,
                 )
+                if not self._is_current_ocr(ocr_gen):
+                    return
                 on_ocr_done(result)
 
                 if (
                     speak_after
+                    and tts_gen is not None
                     and tts_settings.auto_speak
                     and result.text.strip()
-                    and self._is_current(gen)
+                    and self._is_current(tts_gen)
                 ):
                     if on_tts_started:
                         on_tts_started(result.text)
                     await self._speak_with_settings_async(
                         result.text, tts_settings, on_status=on_tts_status
                     )
-                    if on_tts_finished and self._is_current(gen):
+                    if on_tts_finished and self._is_current(tts_gen):
                         on_tts_finished()
             except Exception as exc:
-                if on_error and self._is_current(gen):
+                is_active = (
+                    self._is_current(tts_gen)
+                    if tts_gen is not None
+                    else self._is_current_ocr(ocr_gen)
+                )
+                if on_error and is_active:
                     on_error(str(exc))
 
         assert self._loop is not None

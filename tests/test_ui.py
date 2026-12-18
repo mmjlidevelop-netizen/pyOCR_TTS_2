@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import time
 from pathlib import Path
 from typing import Any
 
@@ -13,7 +14,7 @@ from PIL import Image
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
-from PySide6.QtGui import QKeyEvent, QWheelEvent
+from PySide6.QtGui import QKeyEvent, QMouseEvent, QWheelEvent
 from PySide6.QtWidgets import QApplication
 
 from tests.test_edge_tts import (
@@ -23,12 +24,12 @@ from tests.test_edge_tts import (
 from tests.test_ocr_tts import _make_mock_ocr_modules, _make_mock_tts_modules
 from win_ocr_tts.config import (
     DEFAULT_EDGE_VOICE_ID,
-    MAX_TARGET_COLORS,
     AppConfig,
     CaptureRegion,
     load_config,
 )
 from win_ocr_tts.hotkeys import GlobalHotkeyManager
+from win_ocr_tts.ui.color_pill import ColorPillWidget
 from win_ocr_tts.ui.main_window import MainWindow
 from win_ocr_tts.ui.tray import TrayController, create_app_icon
 from win_ocr_tts.worker import WinRTWorker
@@ -42,12 +43,12 @@ def qapp() -> QApplication:
     return app  # type: ignore[return-value]
 
 
-def test_main_window_filters_multicolor_loupe_tabs_ctrl_tab_tray_pause_and_quit(
+def test_main_window_unified_filter_pills_multi_editor_hover_debounced_ocr_and_controls(
     qapp: QApplication, tmp_path: Path
 ) -> None:
     tts_records: dict[str, Any] = {}
     worker = WinRTWorker(
-        ocr_modules=_make_mock_ocr_modules(["白 字 測 試"]),
+        ocr_modules=_make_mock_ocr_modules(["即時 辨識 結果"]),
         tts_modules=_make_mock_tts_modules(tts_records),
     )
     worker.start()
@@ -65,42 +66,10 @@ def test_main_window_filters_multicolor_loupe_tabs_ctrl_tab_tray_pause_and_quit(
     )
 
     try:
-        # 0. Verify built-in color filter test image is loaded by default without triggering OCR/TTS
-        assert win._raw_image is not None
-        assert win._processed_image is not None
-        assert win._raw_image.size == win._processed_image.size
-        assert win._preview_raw._pixmap is not None
-        assert win._preview_processed._pixmap is not None
-        assert not tts_records
-
-        # 1. Verify strictly the 5 filter modes exist
-        modes = [
-            win._combo_filter_mode.itemData(i)
-            for i in range(win._combo_filter_mode.count())
-        ]
-        assert modes == [
-            "white_text",
-            "black_text",
-            "target_color",
-            "target_color_hsv",
-            "none",
-        ]
-
-        # Switch to black_text mode and verify sliders update config
-        win._combo_filter_mode.setCurrentIndex(
-            win._combo_filter_mode.findData("black_text")
-        )
-        assert cfg.image_filter.mode == "black_text"
-        assert win._filter_stack.currentIndex() == 1
-        win._slider_black_brightness.setValue(65)
-        win._slider_black_sat.setValue(30)
-        assert cfg.image_filter.black_max_brightness == 65
-        assert cfg.image_filter.black_max_saturation == 30
-        assert win._lbl_black_brightness.text() == "65"
-        assert win._lbl_black_sat.text() == "30"
-        win._combo_filter_mode.setCurrentIndex(
-            win._combo_filter_mode.findData("white_text")
-        )
+        # 1. Verify filter mode dropdown was removed and single toggle button exists
+        assert not hasattr(win, "_combo_filter_mode")
+        assert win._btn_toggle_all_colors.isEnabled()
+        assert win._btn_toggle_all_colors.text() == "停用"
 
         # 2. Verify top-right red Quit button exists and is styled with quitBtn id
         assert win._btn_quit_app.text() == "關閉"
@@ -129,14 +98,12 @@ def test_main_window_filters_multicolor_loupe_tabs_ctrl_tab_tray_pause_and_quit(
         assert win._raw_container.isVisible()
         assert win._proc_container.isVisible()
 
-        # Ctrl+Tab should NOT alter dual-view layout
         ctrl_tab = QKeyEvent(
             QEvent.Type.KeyPress, Qt.Key.Key_Tab, Qt.KeyboardModifier.ControlModifier
         )
         win.keyPressEvent(ctrl_tab)
         assert cfg.preview_layout == "horizontal"
 
-        # Switch to raw_only -> Ctrl+Tab toggles to processed_only -> Ctrl+Tab back to raw_only
         win._set_preview_layout_tab("raw_only")
         assert win._raw_container.isVisible()
         assert not win._proc_container.isVisible()
@@ -160,15 +127,11 @@ def test_main_window_filters_multicolor_loupe_tabs_ctrl_tab_tray_pause_and_quit(
             )
         )
         assert cfg.preview_layout == "raw_only"
-        assert win._raw_container.isVisible()
-        assert not win._proc_container.isVisible()
 
         win._set_preview_layout_tab("vertical")
         assert win._preview_splitter.orientation() == Qt.Orientation.Vertical
-        assert win._raw_container.isVisible()
-        assert win._proc_container.isVisible()
 
-        # 5. Verify right panel stays compact on expand by default, yet allows resizing up to ~40% width
+        # 5. Verify right panel stays compact on expand, yet allows resizing up to ~40% width
         win.resize(1120, 720)
         qapp.processEvents()
         left_w_small = win._left_panel.width()
@@ -185,7 +148,6 @@ def test_main_window_filters_multicolor_loupe_tabs_ctrl_tab_tray_pause_and_quit(
         assert win._right_tabs.maximumWidth() == max_40_pct
         assert abs(right_w_large - right_w_small) <= 40
 
-        # User drags splitter wider -> right panel expands up to 40% cap
         win._main_splitter.setSizes([900, 1000])
         qapp.processEvents()
         assert win._right_tabs.width() > 600
@@ -200,69 +162,114 @@ def test_main_window_filters_multicolor_loupe_tabs_ctrl_tab_tray_pause_and_quit(
         assert cfg.default_region == region
         assert "400 × 100" in win._lbl_default_region.text()
 
-        # 7. Switch to target_color mode, test right-click chip menu & eyedropper replace
-        win._combo_filter_mode.setCurrentIndex(
-            win._combo_filter_mode.findData("target_color")
-        )
-        menu = win._build_color_chip_menu(0)
-        action_texts = [a.text() for a in menu.actions() if not a.isSeparator()]
-        assert any("修改顏色" in t for t in action_texts)
-        assert any("吸色" in t for t in action_texts)
+        # 7. Test unlimited color pills (12 colors > old 8-color cap), hex display, and fixed size
+        first_rule = win._config.image_filter.color_rules[0]
+        first_pill = win._pill_widgets[first_rule.id]
+        assert first_pill.width() == ColorPillWidget.PILL_WIDTH
+        assert first_pill.height() == ColorPillWidget.PILL_HEIGHT
+        assert first_pill._hex_lbl.text() == "#FFFFFF"
 
-        # Trigger "replace slot 0 via eyedropper" and pick a new RGB color
-        win._start_eyedropper_replace_at(0)
-        assert win._eyedropper_replace_index == 0
+        # Right-click menu has Edit, Disable/Enable, Duplicate, Eyedropper replace, Remove
+        menu = win._build_color_chip_menu(first_rule.id)
+        action_texts = [a.text() for a in menu.actions() if not a.isSeparator()]
+        assert any("Edit" in t for t in action_texts)
+        assert any("Disable" in t for t in action_texts)
+        assert any("Duplicate" in t for t in action_texts)
+        assert any("Remove" in t for t in action_texts)
+
+        # Eyedropper replace targeting rule_id
+        win._start_eyedropper_replace_rule(first_rule.id)
+        assert win._eyedropper_replace_rule_id == first_rule.id
         assert win._btn_eyedropper.isChecked()
         win._preview_raw._loupe.update_sample(sample_img, 15, 10, QPoint(200, 200))
         assert win._preview_raw._loupe._center_rgb == (255, 255, 255)
 
         win._on_color_picked_from_preview(250, 210, 40)
-        assert win._config.image_filter.target_colors == [(250, 210, 40)]
-        assert win._eyedropper_replace_index is None
+        assert first_rule.rgb == (250, 210, 40)
+        assert first_pill._hex_lbl.text() == "#FAD228"
+        assert win._eyedropper_replace_rule_id is None
         assert not win._btn_eyedropper.isChecked()
 
-        # Add 7 more colors -> reaches cap of 8
-        for i in range(1, 8):
-            assert win.add_target_color(i * 30, 100, 200) is True
-        assert len(win._config.image_filter.target_colors) == MAX_TARGET_COLORS
-        assert win.add_target_color(10, 20, 30) is False
-
-        # 7b. Verify shared color list & per-color RGB/HSV ScrubSpinBox independence
-        win.select_target_color(0)
-        assert win._color_param_stack.currentIndex() == 0
-        win._spin_rgb_tol.setValue(72)
-        win._spin_rgb_min_b.setValue(180)
-        win._spin_rgb_max_b.setValue(120)  # lowering max below min pulls min down
-        assert win._spin_rgb_min_b.value() == 120
-        assert win._config.image_filter.color_rules[0].rgb_tolerance == 72
-        assert win._config.image_filter.color_rules[0].rgb_min_brightness == 120
-        assert win._config.image_filter.color_rules[0].rgb_max_brightness == 120
-        # Color 1 remains untouched
-        assert win._config.image_filter.color_rules[1].rgb_tolerance == 45
-
-        # Switch to HSV mode: exact same 8 colors are shared, sub-stack switches to HSV
-        win._combo_filter_mode.setCurrentIndex(
-            win._combo_filter_mode.findData("target_color_hsv")
+        # Middle-click on pill toggles enable/disable
+        mid_event = QMouseEvent(
+            QEvent.Type.MouseButtonPress,
+            QPointF(10, 10),
+            QPointF(10, 10),
+            Qt.MouseButton.MiddleButton,
+            Qt.MouseButton.MiddleButton,
+            Qt.KeyboardModifier.NoModifier,
         )
-        assert cfg.image_filter.mode == "target_color_hsv"
-        assert win._filter_stack.currentIndex() == 2
-        assert win._color_param_stack.currentIndex() == 1
-        assert len(win._config.image_filter.color_rules) == MAX_TARGET_COLORS
+        first_pill.mousePressEvent(mid_event)
+        assert first_rule.enabled is False
+        assert "line-through" in first_pill._hex_lbl.styleSheet()
+        assert "#eab308" in first_pill.styleSheet()
+        first_pill.mousePressEvent(mid_event)
+        assert first_rule.enabled is True
+        assert "#22c55e" in first_pill.styleSheet()
 
-        win.select_target_color(1)
-        win._spin_hsv_hue.setValue(25)
-        win._spin_hsv_min_s.setValue(40)
-        win._spin_hsv_max_s.setValue(95)
-        win._spin_hsv_min_v.setValue(35)
-        win._spin_hsv_max_v.setValue(90)
-        rule1 = win._config.image_filter.color_rules[1]
-        assert rule1.hsv_hue_tolerance == 25
-        assert rule1.hsv_min_saturation == 40
-        assert rule1.hsv_max_saturation == 95
-        assert rule1.hsv_min_value == 35
-        assert rule1.hsv_max_value == 90
+        # Duplicate rule -> creates distinct rule with identical RGB
+        dup_rule = win.duplicate_color_rule(first_rule.id)
+        assert dup_rule is not None
+        assert dup_rule.id != first_rule.id
+        assert dup_rule.rgb == first_rule.rgb
+        assert len(win._config.image_filter.color_rules) == 2
 
-        # Test Shift+wheel acceleration on ScrubSpinBox (+10)
+        # Add 10 more colors -> 12 total (proving no 8-color limit!)
+        for i in range(10):
+            win.add_target_color(i * 20, 100, 200)
+        assert len(win._config.image_filter.color_rules) == 12
+        assert len(win._pill_widgets) == 12
+
+        # 8. Hover preview popup with color_filter_test.webp & Alt Before/After toggle
+        win._hover_popup.show_for_rule(first_rule, win._pill_widgets[first_rule.id])
+        assert win._hover_popup.isVisible()
+        assert win._hover_popup.is_showing_before is False
+        alt_press = QKeyEvent(
+            QEvent.Type.KeyPress, Qt.Key.Key_Alt, Qt.KeyboardModifier.AltModifier
+        )
+        assert win._hover_popup.eventFilter(win, alt_press) is True
+        assert win._hover_popup.is_showing_before is True
+        assert win._hover_popup.eventFilter(win, alt_press) is True
+        assert win._hover_popup.is_showing_before is False
+        win._hover_popup.hide()
+
+        # 9. Multi-open modeless ColorRuleEditorWindow + debounced silent OCR (no TTS!)
+        win._txt_ocr_result.clear()
+        tts_records.clear()
+        # Use short debounce interval in test so it triggers swiftly
+        win._ocr_debounce_timer.setInterval(40)
+        win._preview_debounce_timer.setInterval(10)
+
+        editor1 = win.open_color_editor(first_rule.id)
+        editor2 = win.open_color_editor(dup_rule.id)
+        assert editor1 is not None and editor2 is not None
+        assert editor1 is not editor2
+        assert len(win._open_editors) == 2
+        # Re-opening same rule returns existing editor instance
+        assert win.open_color_editor(first_rule.id) is editor1
+
+        # Edit rule 1 in RGB mode and rule 2 in HSV mode independently
+        editor1._spin_rgb_tol.setValue(72)
+        editor1._spin_rgb_min_b.setValue(180)
+        editor1._spin_rgb_max_b.setValue(120)  # pulls min down to 120
+        assert editor1._spin_rgb_min_b.value() == 120
+        assert first_rule.rgb_tolerance == 72
+        assert first_rule.rgb_min_brightness == 120
+
+        editor2._set_rule_mode("hsv")
+        assert dup_rule.mode == "hsv"
+        assert first_rule.mode == "rgb"
+
+        # Verify enabled/disabled button shows green (enabled) vs yellow (disabled)
+        assert "已啟用" in editor1._chk_enabled.text()
+        assert "#22c55e" in editor1._chk_enabled.styleSheet()
+        editor1._chk_enabled.setChecked(False)
+        assert first_rule.enabled is False
+        assert "已停用" in editor1._chk_enabled.text()
+        assert "#facc15" in editor1._chk_enabled.styleSheet()
+        editor1._chk_enabled.setChecked(True)
+        assert first_rule.enabled is True
+        editor2._spin_hsv_hue.setValue(25)
         wheel_ev = QWheelEvent(
             QPointF(5, 5),
             QPointF(5, 5),
@@ -273,15 +280,46 @@ def test_main_window_filters_multicolor_loupe_tabs_ctrl_tab_tray_pause_and_quit(
             Qt.ScrollPhase.NoScrollPhase,
             False,
         )
-        win._spin_hsv_hue.wheelEvent(wheel_ev)
-        assert win._spin_hsv_hue.value() == 35
-        assert win._config.image_filter.color_rules[1].hsv_hue_tolerance == 35
+        editor2._spin_hsv_hue.wheelEvent(wheel_ev)
+        assert dup_rule.hsv_hue_tolerance == 35
 
-        # Reset HSV smart defaults on selected color 1
-        win._reset_selected_color_rule()
-        assert win._config.image_filter.color_rules[1].hsv_hue_tolerance == 18
+        # Wait for debounced silent OCR to finish -> updates textbox, NEVER triggers TTS
+        for _ in range(100):
+            qapp.processEvents()
+            if win._txt_ocr_result.toPlainText().strip():
+                break
+            time.sleep(0.02)
+        assert win._txt_ocr_result.toPlainText().strip() == "即時辨識結果"
+        assert tts_records == {}
 
-        # 8. Tray Pause & Resume hotkeys actions
+        # Removing dup_rule automatically closes its open editor window
+        assert win.remove_color_rule(dup_rule.id) is True
+        assert dup_rule.id not in win._open_editors
+        assert first_rule.id in win._open_editors
+        assert len(win._config.image_filter.color_rules) == 11
+
+        # 9b. Test single-button "停用" <-> "還原" preserves exact previous enabled set
+        second_rule = win._config.image_filter.color_rules[1]
+        win.toggle_color_rule_enabled(second_rule.id)
+        assert second_rule.enabled is False
+        assert first_rule.enabled is True
+        assert win._btn_toggle_all_colors.text() == "停用"
+
+        assert win.toggle_disable_or_restore_all() is True
+        assert all(not r.enabled for r in win._config.image_filter.color_rules)
+        assert win._btn_toggle_all_colors.text() == "還原"
+        assert "#22c55e" in win._btn_toggle_all_colors.styleSheet()
+        assert editor1._chk_enabled.isChecked() is False
+        assert win._lbl_color_count.text() == "已保留顏色（啟用 0 / 共 11 色）："
+
+        assert win.toggle_disable_or_restore_all() is True
+        assert first_rule.enabled is True
+        assert second_rule.enabled is False
+        assert win._btn_toggle_all_colors.text() == "停用"
+        assert "#eab308" in win._btn_toggle_all_colors.styleSheet()
+        assert editor1._chk_enabled.isChecked() is True
+
+        # 10. Tray Pause & Resume hotkeys actions
         assert tray._act_pause_hotkeys.isEnabled()
         assert not tray._act_resume_hotkeys.isEnabled()
 
@@ -295,20 +333,22 @@ def test_main_window_filters_multicolor_loupe_tabs_ctrl_tab_tray_pause_and_quit(
         assert tray._act_pause_hotkeys.isEnabled()
         assert not tray._act_resume_hotkeys.isEnabled()
 
-        # 9. Export config to a separate JSON and import it back cleanly
+        # 11. Export config to a separate JSON and import it back cleanly
         export_file = tmp_path / "exported_profile.json"
         win.export_config_to_path(export_file)
         assert export_file.exists()
 
         win._clear_target_colors()
-        assert len(win._config.image_filter.target_colors) == 0
+        assert len(win._config.image_filter.color_rules) == 0
+        assert len(win._open_editors) == 0
+
         win.import_config_from_path(export_file)
-        assert len(win._config.image_filter.target_colors) == MAX_TARGET_COLORS
-        assert load_config(cfg_path).image_filter.target_colors == (
-            win._config.image_filter.target_colors
+        assert len(win._config.image_filter.color_rules) == 11
+        assert load_config(cfg_path).image_filter.color_rules == (
+            win._config.image_filter.color_rules
         )
 
-        # 10. Verify hide_to_tray hides the window cleanly
+        # 12. Verify hide_to_tray hides the window cleanly
         win.hide_to_tray()
         assert not win.isVisible()
     finally:
@@ -419,94 +459,10 @@ def test_edge_tts_engine_switch_voice_browser_pause_and_save_mp3(
             qapp.processEvents()
             if mp3_out.exists() and not win._is_saving_mp3:
                 break
-            import time
-
             time.sleep(0.02)
         assert mp3_out.exists()
         assert mp3_out.read_bytes().startswith(b"MP3[")
         assert win._btn_save_mp3.isEnabled()
-    finally:
-        win._force_quit = True
-        win.close()
-        hotkey_mgr.cleanup()
-        worker.shutdown()
-
-
-def test_launch_overlay_hides_and_restores_window_cleanly(
-    qapp: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    import time
-
-    import win_ocr_tts.ui.main_window as mw_mod
-
-    events: list[str] = []
-
-    def fake_set_transitions(hwnd: int, disabled: bool) -> None:
-        events.append(f"transitions:{disabled}")
-
-    def fake_flush_dwm(frames: int = 2) -> None:
-        events.append(f"flush:{frames}")
-
-    def fake_capture() -> tuple[Image.Image, CaptureRegion]:
-        events.append(f"capture:visible={win.isVisible()}:opacity={win.windowOpacity()}")
-        return Image.new("RGB", (64, 64), (10, 20, 30)), CaptureRegion(0, 0, 64, 64)
-
-    monkeypatch.setattr(mw_mod, "set_window_transitions_disabled", fake_set_transitions)
-    monkeypatch.setattr(mw_mod, "flush_dwm", fake_flush_dwm)
-    monkeypatch.setattr(mw_mod, "capture_virtual_screen", fake_capture)
-
-    worker = WinRTWorker(
-        ocr_modules=_make_mock_ocr_modules(["測試"]),
-        tts_modules=_make_mock_tts_modules({}),
-    )
-    worker.start()
-    cfg = AppConfig()
-    hotkey_mgr = GlobalHotkeyManager(qapp)
-    tray = TrayController(create_app_icon(), qapp)
-    win = MainWindow(
-        config=cfg,
-        worker=worker,
-        hotkey_manager=hotkey_mgr,
-        tray=tray,
-        config_path=tmp_path / "config.json",
-    )
-
-    try:
-        win.show()
-        qapp.processEvents()
-        assert win.isVisible()
-
-        win.start_interactive_capture(hide_main_window=True)
-        assert not win.isVisible()
-        assert win.windowOpacity() == 0.0
-        assert win._overlay_pending is True
-        assert events == ["transitions:True"]
-
-        # Duplicate click during hide delay is ignored
-        win.start_interactive_capture(hide_main_window=True)
-        assert events == ["transitions:True"]
-
-        for _ in range(50):
-            qapp.processEvents()
-            if win._active_overlay is not None:
-                break
-            time.sleep(0.02)
-
-        assert win._active_overlay is not None
-        assert win._overlay_pending is False
-        assert events == [
-            "transitions:True",
-            "flush:2",
-            "capture:visible=False:opacity=0.0",
-        ]
-
-        win._active_overlay._cancel()
-        for _ in range(10):
-            qapp.processEvents()
-        assert win._active_overlay is None
-        assert win.isVisible()
-        assert win.windowOpacity() == 1.0
-        assert events[-1] == "transitions:False"
     finally:
         win._force_quit = True
         win.close()

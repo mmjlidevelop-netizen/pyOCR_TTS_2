@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+from functools import lru_cache
+from importlib import resources
+
 import numpy as np
 from PIL import Image
 
-from .config import ImageFilterSettings, rgb_to_hsv_int
+from .config import ColorFilterRule, ImageFilterSettings, rgb_to_hsv_int
 
 
 def rgb_array_to_hsv(
@@ -40,89 +44,167 @@ def rgb_array_to_hsv(
     return h_deg, s_pct, v_pct
 
 
-def process_image(image: Image.Image, settings: ImageFilterSettings) -> Image.Image:
-    """Apply the configured color filter to a screenshot before OCR.
+@dataclass(frozen=True)
+class PrecomputedImageArrays:
+    """Cached RGB + derived luma/chroma/HSV arrays for instant single-rule preview."""
 
-    Supported modes:
-    - ``"none"``: return an RGB copy of the original image unchanged.
-    - ``"white_text"``: keep bright, low-saturation pixels (white/near-white text)
-      and filter out colored noise/backgrounds. Outputs high-contrast black text on
-      a pure white background for optimal Windows OCR accuracy.
-    - ``"black_text"``: keep dark, low-saturation pixels (black/near-black text)
-      and filter out bright or colored noise/backgrounds. Outputs high-contrast
-      black text on a pure white background for optimal Windows OCR accuracy.
-    - ``"target_color"``: keep pixels matching ANY rule in ``settings.color_rules``
-      using per-color RGB Euclidean tolerance, perceived brightness (luma) band,
-      and RGB chroma band.
-    - ``"target_color_hsv"``: keep pixels matching ANY rule in ``settings.color_rules``
-      using per-color circular Hue tolerance (180° = ignore hue), HSV Saturation
-      band (0..100%), and HSV Value band (0..100%).
+    pil_image: Image.Image
+    arr: np.ndarray
+    luma: np.ndarray
+    chroma: np.ndarray
+    h_deg: np.ndarray
+    s_pct: np.ndarray
+    v_pct: np.ndarray
+
+    @classmethod
+    def from_image(cls, image: Image.Image) -> PrecomputedImageArrays:
+        rgb = image.convert("RGB")
+        arr = np.asarray(rgb, dtype=np.int32)
+        max_c = arr.max(axis=2)
+        min_c = arr.min(axis=2)
+        chroma = max_c - min_c
+        luma = (
+            299 * arr[:, :, 0] + 587 * arr[:, :, 1] + 114 * arr[:, :, 2] + 500
+        ) // 1000
+        h_deg, s_pct, v_pct = rgb_array_to_hsv(arr)
+        return cls(
+            pil_image=rgb,
+            arr=arr,
+            luma=luma,
+            chroma=chroma,
+            h_deg=h_deg,
+            s_pct=s_pct,
+            v_pct=v_pct,
+        )
+
+
+def _compute_rgb_rule_mask(
+    arr: np.ndarray,
+    luma: np.ndarray,
+    chroma: np.ndarray,
+    rule: ColorFilterRule,
+) -> np.ndarray:
+    target = np.array(rule.rgb, dtype=np.int32)
+    diff = arr - target
+    dist_sq = (diff * diff).sum(axis=2)
+    mask = dist_sq <= (rule.rgb_tolerance ** 2)
+    if rule.rgb_min_brightness > 0:
+        mask &= luma >= rule.rgb_min_brightness
+    if rule.rgb_max_brightness < 255:
+        mask &= luma <= rule.rgb_max_brightness
+    if rule.rgb_min_saturation > 0:
+        mask &= chroma >= rule.rgb_min_saturation
+    if rule.rgb_max_saturation < 255:
+        mask &= chroma <= rule.rgb_max_saturation
+    return mask
+
+
+def _compute_hsv_rule_mask(
+    h_deg: np.ndarray,
+    s_pct: np.ndarray,
+    v_pct: np.ndarray,
+    rule: ColorFilterRule,
+) -> np.ndarray:
+    eps = 1e-4
+    mask = (
+        (s_pct >= rule.hsv_min_saturation - eps)
+        & (s_pct <= rule.hsv_max_saturation + eps)
+        & (v_pct >= rule.hsv_min_value - eps)
+        & (v_pct <= rule.hsv_max_value + eps)
+    )
+    if rule.hsv_hue_tolerance < 180:
+        target_h, _, _ = rgb_to_hsv_int(*rule.rgb)
+        dh = np.abs(h_deg - float(target_h))
+        hue_dist = np.minimum(dh, 360.0 - dh)
+        mask &= hue_dist <= (float(rule.hsv_hue_tolerance) + eps)
+    return mask
+
+
+def apply_rule_to_precomputed(
+    precomputed: PrecomputedImageArrays,
+    rule: ColorFilterRule,
+) -> Image.Image:
+    """Apply a single ColorFilterRule (ignoring enabled flag) to precomputed arrays."""
+    norm = rule.normalized()
+    if norm.mode == "hsv":
+        mask = _compute_hsv_rule_mask(
+            precomputed.h_deg, precomputed.s_pct, precomputed.v_pct, norm
+        )
+    else:
+        mask = _compute_rgb_rule_mask(
+            precomputed.arr, precomputed.luma, precomputed.chroma, norm
+        )
+    out = np.full(precomputed.arr.shape, 255, dtype=np.uint8)
+    out[mask] = 0
+    return Image.fromarray(out, mode="RGB")
+
+
+@lru_cache(maxsize=4)
+def load_color_filter_test_preview(
+    max_width: int = 544,
+    max_height: int = 306,
+) -> PrecomputedImageArrays | None:
+    """Load and cache a downscaled precomputed copy of color_filter_test.webp."""
+    try:
+        asset = resources.files("win_ocr_tts").joinpath(
+            "assets", "color_filter_test.webp"
+        )
+        with resources.as_file(asset) as img_path:
+            if not img_path.is_file():
+                return None
+            with Image.open(img_path) as img:
+                rgb = img.convert("RGB")
+                rgb.thumbnail(
+                    (max(64, int(max_width)), max(64, int(max_height))),
+                    Image.Resampling.LANCZOS,
+                )
+                return PrecomputedImageArrays.from_image(rgb)
+    except Exception:
+        return None
+
+
+def process_image(image: Image.Image, settings: ImageFilterSettings) -> Image.Image:
+    """Apply enabled custom RGB/HSV color filter rules to a screenshot before OCR.
+
+    - If no rules are enabled (or the rule list is empty), returns an RGB copy of
+      the original unfiltered image so disabling all rules naturally falls back to
+      direct OCR on the raw screenshot.
+    - Otherwise, keeps pixels matching ANY enabled rule (RGB or HSV) as crisp black
+      text (0) on a pure white background (255) for optimal Windows OCR accuracy.
     """
     normalized = settings.normalized()
     rgb = image.convert("RGB")
 
-    if normalized.mode == "none":
+    active_rules = [rule for rule in normalized.color_rules if rule.enabled]
+    if not active_rules:
         return rgb.copy()
 
     arr = np.asarray(rgb, dtype=np.int32)
+    text_mask = np.zeros(arr.shape[:2], dtype=bool)
 
-    if normalized.mode == "white_text":
+    has_rgb = any(rule.mode == "rgb" for rule in active_rules)
+    has_hsv = any(rule.mode == "hsv" for rule in active_rules)
+
+    luma = chroma = None
+    if has_rgb:
         max_c = arr.max(axis=2)
         min_c = arr.min(axis=2)
         chroma = max_c - min_c
-        text_mask = (min_c >= normalized.white_min_brightness) & (
-            chroma <= normalized.white_max_saturation
-        )
-    elif normalized.mode == "black_text":
-        max_c = arr.max(axis=2)
-        min_c = arr.min(axis=2)
-        chroma = max_c - min_c
-        text_mask = (max_c <= normalized.black_max_brightness) & (
-            chroma <= normalized.black_max_saturation
-        )
-    elif normalized.mode == "target_color":
-        text_mask = np.zeros(arr.shape[:2], dtype=bool)
-        if normalized.color_rules:
-            max_c = arr.max(axis=2)
-            min_c = arr.min(axis=2)
-            chroma = max_c - min_c
-            luma = (
-                299 * arr[:, :, 0] + 587 * arr[:, :, 1] + 114 * arr[:, :, 2] + 500
-            ) // 1000
-            for rule in normalized.color_rules:
-                target = np.array(rule.rgb, dtype=np.int32)
-                diff = arr - target
-                dist_sq = (diff * diff).sum(axis=2)
-                rule_mask = dist_sq <= (rule.rgb_tolerance ** 2)
-                if rule.rgb_min_brightness > 0:
-                    rule_mask &= luma >= rule.rgb_min_brightness
-                if rule.rgb_max_brightness < 255:
-                    rule_mask &= luma <= rule.rgb_max_brightness
-                if rule.rgb_min_saturation > 0:
-                    rule_mask &= chroma >= rule.rgb_min_saturation
-                if rule.rgb_max_saturation < 255:
-                    rule_mask &= chroma <= rule.rgb_max_saturation
-                text_mask |= rule_mask
-    elif normalized.mode == "target_color_hsv":
-        text_mask = np.zeros(arr.shape[:2], dtype=bool)
-        if normalized.color_rules:
-            h_deg, s_pct, v_pct = rgb_array_to_hsv(arr)
-            eps = 1e-4
-            for rule in normalized.color_rules:
-                rule_mask = (
-                    (s_pct >= rule.hsv_min_saturation - eps)
-                    & (s_pct <= rule.hsv_max_saturation + eps)
-                    & (v_pct >= rule.hsv_min_value - eps)
-                    & (v_pct <= rule.hsv_max_value + eps)
-                )
-                if rule.hsv_hue_tolerance < 180:
-                    target_h, _, _ = rgb_to_hsv_int(*rule.rgb)
-                    dh = np.abs(h_deg - float(target_h))
-                    hue_dist = np.minimum(dh, 360.0 - dh)
-                    rule_mask &= hue_dist <= (float(rule.hsv_hue_tolerance) + eps)
-                text_mask |= rule_mask
-    else:
-        return rgb.copy()
+        luma = (
+            299 * arr[:, :, 0] + 587 * arr[:, :, 1] + 114 * arr[:, :, 2] + 500
+        ) // 1000
+
+    h_deg = s_pct = v_pct = None
+    if has_hsv:
+        h_deg, s_pct, v_pct = rgb_array_to_hsv(arr)
+
+    for rule in active_rules:
+        if rule.mode == "hsv":
+            assert h_deg is not None and s_pct is not None and v_pct is not None
+            text_mask |= _compute_hsv_rule_mask(h_deg, s_pct, v_pct, rule)
+        else:
+            assert luma is not None and chroma is not None
+            text_mask |= _compute_rgb_rule_mask(arr, luma, chroma, rule)
 
     # Pure white background (255) with crisp black text (0) for Windows OCR.
     out = np.full(arr.shape, 255, dtype=np.uint8)

@@ -40,6 +40,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
+    QScrollArea,
     QSizePolicy,
     QSlider,
     QSplitter,
@@ -59,16 +60,13 @@ from ..capture import (
 )
 from ..config import (
     DEFAULT_EDGE_VOICE_ID,
-    MAX_TARGET_COLORS,
     AppConfig,
     CaptureRegion,
+    ColorFilterRule,
     HotkeySettings,
-    TargetColorRule,
+    format_rgb_hex,
     get_default_config_path,
     load_config_strict,
-    rgb_chroma_int,
-    rgb_luma_int,
-    rgb_to_hsv_int,
     save_config,
 )
 from ..edge_voices import EdgeVoiceEntry, load_edge_voices
@@ -77,8 +75,9 @@ from ..image_processing import process_image, sample_pixel_rgb
 from ..ocr import OcrLanguageInfo, OcrResult
 from ..tts import VoiceInfo
 from ..worker import WinRTWorker
+from .color_pill import ColorFilterHoverPopup, ColorPillWidget, FlowLayout
+from .color_rule_editor import ColorRuleEditorWindow
 from .overlay import RegionSelectorOverlay, pil_to_qpixmap
-from .scrub_spinbox import ScrubLabel, ScrubSpinBox
 from .tray import TrayController
 from .voice_browser_dialog import EdgeVoiceBrowserDialog
 
@@ -570,8 +569,12 @@ class MainWindow(QMainWindow):
         self._tray_hint_shown = False
         self._force_quit = False
         self._updating_ui = False
-        self._eyedropper_replace_index: int | None = None
-        self._selected_color_index: int = 0
+        self._eyedropper_replace_rule_id: str | None = None
+        self._disabled_all_snapshot: set[str] | None = None
+        self._open_editors: dict[str, ColorRuleEditorWindow] = {}
+        self._pill_widgets: dict[str, ColorPillWidget] = {}
+        self._pending_hover_rule_id: str | None = None
+        self._pending_hover_anchor: QWidget | None = None
 
         self._winrt_voices: list[VoiceInfo] = []
         self._edge_voices, _edge_warn = load_edge_voices(self._config_dir)
@@ -594,6 +597,22 @@ class MainWindow(QMainWindow):
         self._save_timer.setSingleShot(True)
         self._save_timer.setInterval(300)
         self._save_timer.timeout.connect(self._persist_config_now)
+
+        self._preview_debounce_timer = QTimer(self)
+        self._preview_debounce_timer.setSingleShot(True)
+        self._preview_debounce_timer.setInterval(30)
+        self._preview_debounce_timer.timeout.connect(self._refresh_filtered_preview)
+
+        self._ocr_debounce_timer = QTimer(self)
+        self._ocr_debounce_timer.setSingleShot(True)
+        self._ocr_debounce_timer.setInterval(300)
+        self._ocr_debounce_timer.timeout.connect(self._run_debounced_silent_ocr)
+
+        self._hover_timer = QTimer(self)
+        self._hover_timer.setSingleShot(True)
+        self._hover_timer.setInterval(140)
+        self._hover_timer.timeout.connect(self._show_pending_hover_preview)
+        self._hover_popup = ColorFilterHoverPopup(self)
 
         self.setWindowTitle("Win11 截圖 OCR + TTS（Edge 神經語音 / WinRT 離線）")
         self.resize(1120, 720)
@@ -699,84 +718,14 @@ class MainWindow(QMainWindow):
         layout.setContentsMargins(0, 0, 6, 0)
         layout.setSpacing(10)
 
-        # Filter Settings Group
-        filter_group = QGroupBox("影像濾鏡前處理")
+        # Filter Settings Group (always uses unified custom RGB/HSV color filter)
+        filter_group = QGroupBox("影像濾鏡：保留自訂顏色文字 (RGB/HSV)")
         fg_layout = QVBoxLayout(filter_group)
-        fg_layout.setSpacing(8)
-
-        mode_row = QHBoxLayout()
-        mode_row.addWidget(QLabel("濾鏡模式："))
-        self._combo_filter_mode = QComboBox()
-        self._combo_filter_mode.addItem("只保留白色文字（亮度＋低彩度過濾）", "white_text")
-        self._combo_filter_mode.addItem("只保留黑色文字（暗度＋低彩度過濾）", "black_text")
-        self._combo_filter_mode.addItem(
-            "保留自訂顏色文字 RGB（最多 8 色＋每色微調）", "target_color"
-        )
-        self._combo_filter_mode.addItem(
-            "保留自訂顏色文字 HSV（最多 8 色＋每色微調）", "target_color_hsv"
-        )
-        self._combo_filter_mode.addItem("關閉（原圖直接辨識）", "none")
-        self._combo_filter_mode.currentIndexChanged.connect(
-            self._on_filter_mode_changed
-        )
-        mode_row.addWidget(self._combo_filter_mode, stretch=1)
-        fg_layout.addLayout(mode_row)
-
-        self._filter_stack = QStackedWidget()
-
-        # Page 0: white_text
-        white_page = QWidget()
-        white_form = QFormLayout(white_page)
-        white_form.setContentsMargins(0, 4, 0, 0)
-
-        self._slider_white_brightness, self._lbl_white_brightness = self._make_slider(
-            0, 255, 205
-        )
-        self._slider_white_brightness.valueChanged.connect(self._on_filter_param_changed)
-        white_form.addRow(
-            "最小亮度 (過濾暗處)：",
-            self._wrap_slider(self._slider_white_brightness, self._lbl_white_brightness),
-        )
-
-        self._slider_white_sat, self._lbl_white_sat = self._make_slider(0, 255, 255)
-        self._slider_white_sat.valueChanged.connect(self._on_filter_param_changed)
-        white_form.addRow(
-            "最大彩度 (濾除彩色雜訊)：",
-            self._wrap_slider(self._slider_white_sat, self._lbl_white_sat),
-        )
-        self._filter_stack.addWidget(white_page)
-
-        # Page 1: black_text
-        black_page = QWidget()
-        black_form = QFormLayout(black_page)
-        black_form.setContentsMargins(0, 4, 0, 0)
-
-        self._slider_black_brightness, self._lbl_black_brightness = self._make_slider(
-            0, 255, 20
-        )
-        self._slider_black_brightness.valueChanged.connect(self._on_filter_param_changed)
-        black_form.addRow(
-            "最大亮度 (過濾亮處)：",
-            self._wrap_slider(self._slider_black_brightness, self._lbl_black_brightness),
-        )
-
-        self._slider_black_sat, self._lbl_black_sat = self._make_slider(0, 255, 20)
-        self._slider_black_sat.valueChanged.connect(self._on_filter_param_changed)
-        black_form.addRow(
-            "最大彩度 (濾除彩色雜訊)：",
-            self._wrap_slider(self._slider_black_sat, self._lbl_black_sat),
-        )
-        self._filter_stack.addWidget(black_page)
-
-        # Page 2: Shared custom color list (up to 8 colors + magnifier eyedropper)
-        # Used by both target_color (RGB) and target_color_hsv (HSV) modes.
-        color_page = QWidget()
-        color_layout = QVBoxLayout(color_page)
-        color_layout.setContentsMargins(0, 4, 0, 0)
-        color_layout.setSpacing(6)
+        fg_layout.setSpacing(6)
 
         color_ctrl_row = QHBoxLayout()
-        self._lbl_color_count = QLabel(f"已保留顏色 (1 / {MAX_TARGET_COLORS})：")
+        color_ctrl_row.setSpacing(6)
+        self._lbl_color_count = QLabel("已保留顏色（啟用 1 / 共 1 色）：")
         color_ctrl_row.addWidget(self._lbl_color_count)
 
         self._btn_eyedropper = QPushButton("點原圖吸色（放大鏡）")
@@ -788,247 +737,44 @@ class MainWindow(QMainWindow):
         self._btn_add_color.clicked.connect(self._add_color_via_dialog)
         color_ctrl_row.addWidget(self._btn_add_color)
 
+        self._btn_toggle_all_colors = QPushButton("停用")
+        self._btn_toggle_all_colors.setMinimumWidth(68)
+        self._btn_toggle_all_colors.clicked.connect(self.toggle_disable_or_restore_all)
+        color_ctrl_row.addWidget(self._btn_toggle_all_colors)
+
         self._btn_clear_colors = QPushButton("清空")
         self._btn_clear_colors.clicked.connect(self._clear_target_colors)
         color_ctrl_row.addWidget(self._btn_clear_colors)
         color_ctrl_row.addStretch(1)
-        color_layout.addLayout(color_ctrl_row)
+        fg_layout.addLayout(color_ctrl_row)
+
+        self._pills_scroll = QScrollArea()
+        self._pills_scroll.setWidgetResizable(True)
+        self._pills_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._pills_scroll.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        )
+        self._pills_scroll.setMinimumHeight(44)
+        self._pills_scroll.setMaximumHeight(118)
+        self._pills_scroll.setStyleSheet(
+            "QScrollArea { background-color: #0b1220; border: 1px solid #1e293b; "
+            "border-radius: 6px; }"
+        )
 
         self._color_chips_widget = QWidget()
-        self._color_grid = QGridLayout(self._color_chips_widget)
-        self._color_grid.setContentsMargins(0, 2, 0, 2)
-        self._color_grid.setSpacing(6)
-        color_layout.addWidget(self._color_chips_widget)
+        self._color_chips_widget.setStyleSheet("background: transparent;")
+        self._color_flow = FlowLayout(
+            self._color_chips_widget, margin=6, h_spacing=6, v_spacing=6
+        )
+        self._pills_scroll.setWidget(self._color_chips_widget)
+        fg_layout.addWidget(self._pills_scroll)
 
-        # Compact per-color parameter editor card (ScrubSpinBox + ScrubLabel)
-        param_card = QFrame()
-        param_card.setObjectName("colorParamCard")
-        param_card_layout = QVBoxLayout(param_card)
-        param_card_layout.setContentsMargins(8, 6, 8, 6)
-        param_card_layout.setSpacing(5)
-
-        sel_header = QHBoxLayout()
-        sel_header.setSpacing(6)
-        self._lbl_selected_swatch = QLabel()
-        self._lbl_selected_swatch.setFixedSize(16, 16)
-        self._lbl_selected_swatch.setStyleSheet(
-            "background-color: #ffffff; border: 1px solid #94a3b8; border-radius: 3px;"
+        pill_hint = QLabel(
+            "提示：雙擊編輯（可多開）｜中鍵啟用/停用｜右鍵選單（複製/移除）｜懸停預覽（按 Alt 切換 Before/After）"
         )
-        sel_header.addWidget(self._lbl_selected_swatch)
-
-        self._lbl_selected_info = QLabel("選中顏色 #1")
-        self._lbl_selected_info.setStyleSheet(
-            "border: none; background: transparent; font-size: 12px; color: #e2e8f0;"
-        )
-        sel_header.addWidget(self._lbl_selected_info, stretch=1)
-
-        self._btn_reset_color_rule = QPushButton("重設此色")
-        self._btn_reset_color_rule.setStyleSheet("padding: 2px 8px; font-size: 11px;")
-        self._btn_reset_color_rule.setToolTip("將目前選中顏色的參數還原為預設值")
-        self._btn_reset_color_rule.clicked.connect(self._reset_selected_color_rule)
-        sel_header.addWidget(self._btn_reset_color_rule)
-        param_card_layout.addLayout(sel_header)
-
-        self._color_param_stack = QStackedWidget()
-        self._color_param_stack.setStyleSheet("background: transparent;")
-
-        # Sub-page 0: RGB per-color parameters
-        rgb_param_page = QWidget()
-        rgb_param_layout = QVBoxLayout(rgb_param_page)
-        rgb_param_layout.setContentsMargins(0, 0, 0, 0)
-        rgb_param_layout.setSpacing(4)
-
-        self._spin_rgb_tol = ScrubSpinBox(0, 255, 45, fast_step=10)
-        self._spin_rgb_min_b = ScrubSpinBox(0, 255, 0, fast_step=10)
-        self._spin_rgb_max_b = ScrubSpinBox(0, 255, 255, fast_step=10)
-        self._spin_rgb_min_s = ScrubSpinBox(0, 255, 0, fast_step=10)
-        self._spin_rgb_max_s = ScrubSpinBox(0, 255, 255, fast_step=10)
-
-        self._spin_rgb_tol.valueChanged.connect(
-            lambda _v: self._on_rgb_rule_param_changed("tol")
-        )
-        self._spin_rgb_min_b.valueChanged.connect(
-            lambda _v: self._on_rgb_rule_param_changed("min_b")
-        )
-        self._spin_rgb_max_b.valueChanged.connect(
-            lambda _v: self._on_rgb_rule_param_changed("max_b")
-        )
-        self._spin_rgb_min_s.valueChanged.connect(
-            lambda _v: self._on_rgb_rule_param_changed("min_s")
-        )
-        self._spin_rgb_max_s.valueChanged.connect(
-            lambda _v: self._on_rgb_rule_param_changed("max_s")
-        )
-
-        rgb_row1 = QHBoxLayout()
-        rgb_row1.setSpacing(6)
-        rgb_row1.addWidget(
-            ScrubLabel(
-                "色彩容差",
-                self._spin_rgb_tol,
-                on_double_click=lambda: self._spin_rgb_tol.setValue(45),
-            )
-        )
-        rgb_row1.addWidget(self._spin_rgb_tol)
-        rgb_hint = QLabel("提示：點擊色票切換編輯，可輸入、滾輪(Shift×10)或拖曳標籤微調")
-        rgb_hint.setObjectName("hintLabel")
-        rgb_hint.setStyleSheet(
-            "border: none; background: transparent; color: #94a3b8; font-size: 11px;"
-        )
-        rgb_row1.addWidget(rgb_hint, stretch=1)
-        rgb_param_layout.addLayout(rgb_row1)
-
-        rgb_row2 = QHBoxLayout()
-        rgb_row2.setSpacing(4)
-        rgb_row2.addWidget(
-            ScrubLabel(
-                "亮度最小",
-                self._spin_rgb_min_b,
-                on_double_click=lambda: self._spin_rgb_min_b.setValue(0),
-            )
-        )
-        rgb_row2.addWidget(self._spin_rgb_min_b)
-        rgb_tilde_b = QLabel("~")
-        rgb_tilde_b.setStyleSheet("border: none; background: transparent; color: #94a3b8;")
-        rgb_row2.addWidget(rgb_tilde_b)
-        rgb_row2.addWidget(
-            ScrubLabel(
-                "最大",
-                self._spin_rgb_max_b,
-                on_double_click=lambda: self._spin_rgb_max_b.setValue(255),
-            )
-        )
-        rgb_row2.addWidget(self._spin_rgb_max_b)
-        rgb_row2.addSpacing(12)
-        rgb_row2.addWidget(
-            ScrubLabel(
-                "彩度最小",
-                self._spin_rgb_min_s,
-                on_double_click=lambda: self._spin_rgb_min_s.setValue(0),
-            )
-        )
-        rgb_row2.addWidget(self._spin_rgb_min_s)
-        rgb_tilde_s = QLabel("~")
-        rgb_tilde_s.setStyleSheet("border: none; background: transparent; color: #94a3b8;")
-        rgb_row2.addWidget(rgb_tilde_s)
-        rgb_row2.addWidget(
-            ScrubLabel(
-                "最大",
-                self._spin_rgb_max_s,
-                on_double_click=lambda: self._spin_rgb_max_s.setValue(255),
-            )
-        )
-        rgb_row2.addWidget(self._spin_rgb_max_s)
-        rgb_row2.addStretch(1)
-        rgb_param_layout.addLayout(rgb_row2)
-        self._color_param_stack.addWidget(rgb_param_page)
-
-        # Sub-page 1: HSV per-color parameters
-        hsv_param_page = QWidget()
-        hsv_param_layout = QVBoxLayout(hsv_param_page)
-        hsv_param_layout.setContentsMargins(0, 0, 0, 0)
-        hsv_param_layout.setSpacing(4)
-
-        self._spin_hsv_hue = ScrubSpinBox(0, 180, 18, suffix="°", fast_step=10)
-        self._spin_hsv_min_s = ScrubSpinBox(0, 100, 0, suffix="%", fast_step=5)
-        self._spin_hsv_max_s = ScrubSpinBox(0, 100, 100, suffix="%", fast_step=5)
-        self._spin_hsv_min_v = ScrubSpinBox(0, 100, 0, suffix="%", fast_step=5)
-        self._spin_hsv_max_v = ScrubSpinBox(0, 100, 100, suffix="%", fast_step=5)
-
-        self._spin_hsv_hue.valueChanged.connect(
-            lambda _v: self._on_hsv_rule_param_changed("hue")
-        )
-        self._spin_hsv_min_s.valueChanged.connect(
-            lambda _v: self._on_hsv_rule_param_changed("min_s")
-        )
-        self._spin_hsv_max_s.valueChanged.connect(
-            lambda _v: self._on_hsv_rule_param_changed("max_s")
-        )
-        self._spin_hsv_min_v.valueChanged.connect(
-            lambda _v: self._on_hsv_rule_param_changed("min_v")
-        )
-        self._spin_hsv_max_v.valueChanged.connect(
-            lambda _v: self._on_hsv_rule_param_changed("max_v")
-        )
-
-        hsv_row1 = QHBoxLayout()
-        hsv_row1.setSpacing(6)
-        hsv_row1.addWidget(
-            ScrubLabel(
-                "色相容差 ±",
-                self._spin_hsv_hue,
-                on_double_click=self._reset_selected_color_rule,
-            )
-        )
-        hsv_row1.addWidget(self._spin_hsv_hue)
-        self._lbl_hsv_hue_hint = QLabel("環狀比對色相（180° = 不限色相，適用黑白灰）")
-        self._lbl_hsv_hue_hint.setStyleSheet(
-            "border: none; background: transparent; color: #94a3b8; font-size: 11px;"
-        )
-        hsv_row1.addWidget(self._lbl_hsv_hue_hint, stretch=1)
-        hsv_param_layout.addLayout(hsv_row1)
-
-        hsv_row2 = QHBoxLayout()
-        hsv_row2.setSpacing(4)
-        hsv_row2.addWidget(
-            ScrubLabel(
-                "飽和最小",
-                self._spin_hsv_min_s,
-                on_double_click=lambda: self._spin_hsv_min_s.setValue(0),
-            )
-        )
-        hsv_row2.addWidget(self._spin_hsv_min_s)
-        hsv_tilde_s = QLabel("~")
-        hsv_tilde_s.setStyleSheet("border: none; background: transparent; color: #94a3b8;")
-        hsv_row2.addWidget(hsv_tilde_s)
-        hsv_row2.addWidget(
-            ScrubLabel(
-                "最大",
-                self._spin_hsv_max_s,
-                on_double_click=lambda: self._spin_hsv_max_s.setValue(100),
-            )
-        )
-        hsv_row2.addWidget(self._spin_hsv_max_s)
-        hsv_row2.addSpacing(12)
-        hsv_row2.addWidget(
-            ScrubLabel(
-                "明度最小",
-                self._spin_hsv_min_v,
-                on_double_click=lambda: self._spin_hsv_min_v.setValue(0),
-            )
-        )
-        hsv_row2.addWidget(self._spin_hsv_min_v)
-        hsv_tilde_v = QLabel("~")
-        hsv_tilde_v.setStyleSheet("border: none; background: transparent; color: #94a3b8;")
-        hsv_row2.addWidget(hsv_tilde_v)
-        hsv_row2.addWidget(
-            ScrubLabel(
-                "最大",
-                self._spin_hsv_max_v,
-                on_double_click=lambda: self._spin_hsv_max_v.setValue(100),
-            )
-        )
-        hsv_row2.addWidget(self._spin_hsv_max_v)
-        hsv_row2.addStretch(1)
-        hsv_param_layout.addLayout(hsv_row2)
-        self._color_param_stack.addWidget(hsv_param_page)
-
-        param_card_layout.addWidget(self._color_param_stack)
-        color_layout.addWidget(param_card)
-        self._filter_stack.addWidget(color_page)
-
-        # Page 3: none
-        none_page = QWidget()
-        none_layout = QVBoxLayout(none_page)
-        none_layout.setContentsMargins(0, 6, 0, 0)
-        hint = QLabel("已關閉影像濾鏡，將直接使用原始截圖進行 Windows OCR 辨識。")
-        hint.setObjectName("hintLabel")
-        hint.setWordWrap(True)
-        none_layout.addWidget(hint)
-        none_layout.addStretch(1)
-        self._filter_stack.addWidget(none_page)
-
-        fg_layout.addWidget(self._filter_stack)
+        pill_hint.setObjectName("hintLabel")
+        pill_hint.setStyleSheet("color: #94a3b8; font-size: 11px;")
+        fg_layout.addWidget(pill_hint)
         layout.addWidget(filter_group)
 
         # Image Previews Group with browser-style tab bar
@@ -1386,25 +1132,9 @@ class MainWindow(QMainWindow):
         try:
             flt = self._config.image_filter.normalized()
             self._config.image_filter = flt
-            idx = self._combo_filter_mode.findData(flt.mode)
-            self._combo_filter_mode.setCurrentIndex(idx if idx >= 0 else 0)
-            self._sync_filter_stack(flt.mode)
-
-            self._slider_white_brightness.setValue(flt.white_min_brightness)
-            self._lbl_white_brightness.setText(str(flt.white_min_brightness))
-            self._slider_white_sat.setValue(flt.white_max_saturation)
-            self._lbl_white_sat.setText(str(flt.white_max_saturation))
-            self._slider_black_brightness.setValue(flt.black_max_brightness)
-            self._lbl_black_brightness.setText(str(flt.black_max_brightness))
-            self._slider_black_sat.setValue(flt.black_max_saturation)
-            self._lbl_black_sat.setText(str(flt.black_max_saturation))
-            self._selected_color_index = (
-                min(self._selected_color_index, len(flt.color_rules) - 1)
-                if flt.color_rules
-                else 0
-            )
+            self._disabled_all_snapshot = None
+            self._close_all_color_editors()
             self._rebuild_color_chips()
-            self._sync_selected_color_editor()
 
             self._set_preview_layout_tab(self._config.preview_layout, apply=True)
 
@@ -1610,540 +1340,471 @@ class MainWindow(QMainWindow):
         )
 
     # ------------------------------------------------------------------
-    # Image Filter, Multi-Color Chips (up to 8) & Magnifier Eyedropper
+    # Unified Custom Color Filter (RGB/HSV), Pills, Hover Preview & Multi-Open Editors
     # ------------------------------------------------------------------
 
-    def _sync_filter_stack(self, mode: str) -> None:
-        page_map = {
-            "white_text": 0,
-            "black_text": 1,
-            "target_color": 2,
-            "target_color_hsv": 2,
-            "none": 3,
-        }
-        self._filter_stack.setCurrentIndex(page_map.get(mode, 0))
-        if mode == "target_color":
-            self._color_param_stack.setCurrentIndex(0)
-            self._sync_selected_color_editor()
-        elif mode == "target_color_hsv":
-            self._color_param_stack.setCurrentIndex(1)
-            self._sync_selected_color_editor()
-        if mode not in ("target_color", "target_color_hsv") and self._btn_eyedropper.isChecked():
-            self._btn_eyedropper.setChecked(False)
+    def _find_rule_index(self, rule_id: str) -> int:
+        for i, rule in enumerate(self._config.image_filter.color_rules):
+            if rule.id == rule_id:
+                return i
+        return -1
 
-    def _on_filter_mode_changed(self) -> None:
-        if self._updating_ui:
-            return
-        mode = str(self._combo_filter_mode.currentData() or "white_text")
-        self._config.image_filter.mode = mode
-        self._sync_filter_stack(mode)
-        self._refresh_filtered_preview()
-        self._schedule_save_config()
-
-    def _on_filter_param_changed(self) -> None:
-        if self._updating_ui:
-            return
-        flt = self._config.image_filter
-        flt.white_min_brightness = self._slider_white_brightness.value()
-        flt.white_max_saturation = self._slider_white_sat.value()
-        flt.black_max_brightness = self._slider_black_brightness.value()
-        flt.black_max_saturation = self._slider_black_sat.value()
-
-        self._lbl_white_brightness.setText(str(flt.white_min_brightness))
-        self._lbl_white_sat.setText(str(flt.white_max_saturation))
-        self._lbl_black_brightness.setText(str(flt.black_max_brightness))
-        self._lbl_black_sat.setText(str(flt.black_max_saturation))
-
-        self._refresh_filtered_preview()
-        self._schedule_save_config()
-
-    def _get_selected_color_rule(self) -> TargetColorRule | None:
-        rules = self._config.image_filter.color_rules
-        if not rules:
+    def _find_rule_by_id(self, rule_id: str) -> ColorFilterRule | None:
+        idx = self._find_rule_index(rule_id)
+        if idx < 0:
             return None
-        if not (0 <= self._selected_color_index < len(rules)):
-            self._selected_color_index = 0
-        return rules[self._selected_color_index]
+        return self._config.image_filter.color_rules[idx]
 
-    def select_target_color(self, index: int) -> None:
-        """Select a color chip by index to inspect/tune its RGB & HSV parameters."""
-        rules = self._config.image_filter.color_rules
-        if not (0 <= index < len(rules)):
+    def _schedule_filter_update(self, *, immediate_preview: bool = False) -> None:
+        """Update filtered preview (immediate or 30ms coalesced) and debounce silent OCR."""
+        if immediate_preview:
+            self._preview_debounce_timer.stop()
+            self._refresh_filtered_preview()
+        else:
+            self._preview_debounce_timer.start()
+        self._ocr_debounce_timer.start()
+        self._schedule_save_config()
+
+    def _run_debounced_silent_ocr(self) -> None:
+        """Run OCR on the latest filtered preview without triggering TTS."""
+        if self._raw_image is None:
             return
-        self._selected_color_index = index
-        self._rebuild_color_chips()
-        self._sync_selected_color_editor()
+        if self._preview_debounce_timer.isActive():
+            self._preview_debounce_timer.stop()
+            self._refresh_filtered_preview()
+        if self._processed_image is None:
+            self._refresh_filtered_preview()
+        if self._processed_image is not None:
+            self._submit_ocr_pipeline(self._processed_image, speak_after=False)
 
-    def _sync_selected_color_editor(self) -> None:
-        rule = self._get_selected_color_rule()
-        is_hsv = self._config.image_filter.mode == "target_color_hsv"
-        self._btn_reset_color_rule.setText("智慧重設" if is_hsv else "重設此色")
-
-        all_spins = (
-            self._spin_rgb_tol,
-            self._spin_rgb_min_b,
-            self._spin_rgb_max_b,
-            self._spin_rgb_min_s,
-            self._spin_rgb_max_s,
-            self._spin_hsv_hue,
-            self._spin_hsv_min_s,
-            self._spin_hsv_max_s,
-            self._spin_hsv_min_v,
-            self._spin_hsv_max_v,
+    def _update_color_count_label(self) -> None:
+        rules = self._config.image_filter.color_rules
+        enabled_count = sum(1 for r in rules if r.enabled)
+        if enabled_count > 0:
+            self._disabled_all_snapshot = None
+        self._lbl_color_count.setText(
+            f"已保留顏色（啟用 {enabled_count} / 共 {len(rules)} 色）："
         )
 
-        prev_updating = self._updating_ui
-        self._updating_ui = True
-        try:
-            if rule is None:
-                self._lbl_selected_swatch.setStyleSheet(
-                    "background-color: #1e293b; border: 1px dashed #475569; border-radius: 3px;"
-                )
-                self._lbl_selected_info.setText("尚未選取顏色，請先新增或吸取至少一個顏色")
-                self._btn_reset_color_rule.setEnabled(False)
-                for sp in all_spins:
-                    sp.setEnabled(False)
-                return
-
-            r, g, b = rule.rgb
-            self._lbl_selected_swatch.setStyleSheet(
-                f"background-color: rgb({r}, {g}, {b}); border: 1px solid #94a3b8; border-radius: 3px;"
+        if not rules:
+            self._btn_toggle_all_colors.setText("停用")
+            self._btn_toggle_all_colors.setEnabled(False)
+            self._btn_toggle_all_colors.setToolTip("尚未新增任何顏色規則")
+            self._btn_toggle_all_colors.setStyleSheet(
+                "QPushButton { background-color: #1e293b; border: 1px solid #334155; "
+                "color: #64748b; padding: 6px 10px; }"
             )
-            slot_no = self._selected_color_index + 1
-            if is_hsv:
-                h, s, v = rgb_to_hsv_int(r, g, b)
-                self._lbl_selected_info.setText(
-                    f"選中 #{slot_no}：RGB({r},{g},{b})｜H {h}° / S {s}% / V {v}%"
-                )
-            else:
-                luma = rgb_luma_int(r, g, b)
-                chroma = rgb_chroma_int(r, g, b)
-                self._lbl_selected_info.setText(
-                    f"選中 #{slot_no}：RGB({r},{g},{b})｜亮度 {luma}｜彩度 {chroma}"
-                )
-
-            self._btn_reset_color_rule.setEnabled(True)
-            for sp in all_spins:
-                sp.setEnabled(True)
-
-            self._spin_rgb_tol.setValue(rule.rgb_tolerance)
-            self._spin_rgb_min_b.setValue(rule.rgb_min_brightness)
-            self._spin_rgb_max_b.setValue(rule.rgb_max_brightness)
-            self._spin_rgb_min_s.setValue(rule.rgb_min_saturation)
-            self._spin_rgb_max_s.setValue(rule.rgb_max_saturation)
-
-            self._spin_hsv_hue.setValue(rule.hsv_hue_tolerance)
-            self._spin_hsv_min_s.setValue(rule.hsv_min_saturation)
-            self._spin_hsv_max_s.setValue(rule.hsv_max_saturation)
-            self._spin_hsv_min_v.setValue(rule.hsv_min_value)
-            self._spin_hsv_max_v.setValue(rule.hsv_max_value)
-            self._update_hsv_hue_hint(rule.hsv_hue_tolerance)
-        finally:
-            self._updating_ui = prev_updating
-
-    def _update_hsv_hue_hint(self, hue_tol: int) -> None:
-        if hue_tol >= 180:
-            self._lbl_hsv_hue_hint.setText("目前：不限色相（純由飽和度＋明度篩選，適用黑白灰）")
-        else:
-            self._lbl_hsv_hue_hint.setText(
-                f"環狀比對 H ± {hue_tol}°（調到 180° 可忽略色相）"
+        elif enabled_count > 0:
+            self._btn_toggle_all_colors.setText("停用")
+            self._btn_toggle_all_colors.setEnabled(True)
+            self._btn_toggle_all_colors.setToolTip(
+                "暫時停用所有顏色規則（直接以原圖辨識，再次點擊可還原）"
             )
-
-    def _on_rgb_rule_param_changed(self, source: str) -> None:
-        if self._updating_ui:
-            return
-        rule = self._get_selected_color_rule()
-        if rule is None:
-            return
-
-        self._updating_ui = True
-        try:
-            min_b = self._spin_rgb_min_b.value()
-            max_b = self._spin_rgb_max_b.value()
-            if source == "min_b" and min_b > max_b:
-                max_b = min_b
-                self._spin_rgb_max_b.setValue(max_b)
-            elif source == "max_b" and max_b < min_b:
-                min_b = max_b
-                self._spin_rgb_min_b.setValue(min_b)
-
-            min_s = self._spin_rgb_min_s.value()
-            max_s = self._spin_rgb_max_s.value()
-            if source == "min_s" and min_s > max_s:
-                max_s = min_s
-                self._spin_rgb_max_s.setValue(max_s)
-            elif source == "max_s" and max_s < min_s:
-                min_s = max_s
-                self._spin_rgb_min_s.setValue(min_s)
-
-            rule.rgb_tolerance = self._spin_rgb_tol.value()
-            rule.rgb_min_brightness = min_b
-            rule.rgb_max_brightness = max_b
-            rule.rgb_min_saturation = min_s
-            rule.rgb_max_saturation = max_s
-        finally:
-            self._updating_ui = False
-
-        self._refresh_filtered_preview()
-        self._schedule_save_config()
-
-    def _on_hsv_rule_param_changed(self, source: str) -> None:
-        if self._updating_ui:
-            return
-        rule = self._get_selected_color_rule()
-        if rule is None:
-            return
-
-        self._updating_ui = True
-        try:
-            min_s = self._spin_hsv_min_s.value()
-            max_s = self._spin_hsv_max_s.value()
-            if source == "min_s" and min_s > max_s:
-                max_s = min_s
-                self._spin_hsv_max_s.setValue(max_s)
-            elif source == "max_s" and max_s < min_s:
-                min_s = max_s
-                self._spin_hsv_min_s.setValue(min_s)
-
-            min_v = self._spin_hsv_min_v.value()
-            max_v = self._spin_hsv_max_v.value()
-            if source == "min_v" and min_v > max_v:
-                max_v = min_v
-                self._spin_hsv_max_v.setValue(max_v)
-            elif source == "max_v" and max_v < min_v:
-                min_v = max_v
-                self._spin_hsv_min_v.setValue(min_v)
-
-            rule.hsv_hue_tolerance = self._spin_hsv_hue.value()
-            rule.hsv_min_saturation = min_s
-            rule.hsv_max_saturation = max_s
-            rule.hsv_min_value = min_v
-            rule.hsv_max_value = max_v
-            self._update_hsv_hue_hint(rule.hsv_hue_tolerance)
-        finally:
-            self._updating_ui = False
-
-        self._refresh_filtered_preview()
-        self._schedule_save_config()
-
-    def _reset_selected_color_rule(self) -> None:
-        rule = self._get_selected_color_rule()
-        if rule is None:
-            return
-        if self._config.image_filter.mode == "target_color_hsv":
-            rule.reset_hsv_defaults()
-            self.statusBar().showMessage(
-                f"已為第 {self._selected_color_index + 1} 個顏色重新套用 HSV 智慧預設範圍"
+            self._btn_toggle_all_colors.setStyleSheet(
+                "QPushButton { background-color: #422006; border: 1px solid #eab308; "
+                "color: #fef08a; padding: 6px 10px; font-weight: 600; }"
+                "QPushButton:hover { background-color: #713f12; border-color: #facc15; }"
+            )
+        elif self._disabled_all_snapshot is not None:
+            self._btn_toggle_all_colors.setText("還原")
+            self._btn_toggle_all_colors.setEnabled(True)
+            self._btn_toggle_all_colors.setToolTip("還原按「停用」前各顏色的啟用狀態")
+            self._btn_toggle_all_colors.setStyleSheet(
+                "QPushButton { background-color: #14532d; border: 1px solid #22c55e; "
+                "color: #dcfce7; padding: 6px 10px; font-weight: 600; }"
+                "QPushButton:hover { background-color: #166534; border-color: #4ade80; }"
             )
         else:
-            rule.reset_rgb_defaults(self._config.image_filter.color_tolerance)
-            self.statusBar().showMessage(
-                f"已重設第 {self._selected_color_index + 1} 個顏色的 RGB 過濾參數"
+            self._btn_toggle_all_colors.setText("全啟用")
+            self._btn_toggle_all_colors.setEnabled(True)
+            self._btn_toggle_all_colors.setToolTip("啟用所有顏色規則")
+            self._btn_toggle_all_colors.setStyleSheet(
+                "QPushButton { background-color: #14532d; border: 1px solid #22c55e; "
+                "color: #dcfce7; padding: 6px 10px; font-weight: 600; }"
+                "QPushButton:hover { background-color: #166534; border-color: #4ade80; }"
             )
-        self._sync_selected_color_editor()
-        self._refresh_filtered_preview()
-        self._schedule_save_config()
+
+    def toggle_disable_or_restore_all(self) -> bool:
+        """Single-button toggle: disable all -> restore snapshot (or enable all if no snapshot)."""
+        rules = self._config.image_filter.color_rules
+        if not rules:
+            return False
+        if any(r.enabled for r in rules):
+            return self.disable_all_color_rules()
+        if self._disabled_all_snapshot is not None:
+            return self.restore_disabled_color_rules()
+        for rule in rules:
+            rule.enabled = True
+        for rule in rules:
+            self._refresh_single_pill(rule.id)
+            editor = self._open_editors.get(rule.id)
+            if editor is not None:
+                editor.sync_from_rule(rule)
+        self._update_color_count_label()
+        self._schedule_filter_update(immediate_preview=True)
+        self.statusBar().showMessage("已啟用全部顏色規則")
+        return True
+
+    def disable_all_color_rules(self) -> bool:
+        """Disable every color rule, remembering previously enabled IDs for restore."""
+        rules = self._config.image_filter.color_rules
+        currently_enabled = {r.id for r in rules if r.enabled}
+        if not currently_enabled:
+            return False
+        self._disabled_all_snapshot = currently_enabled
+        for rule in rules:
+            rule.enabled = False
+        for rule in rules:
+            self._refresh_single_pill(rule.id)
+            editor = self._open_editors.get(rule.id)
+            if editor is not None:
+                editor.sync_from_rule(rule)
+        self._update_color_count_label()
+        self._schedule_filter_update(immediate_preview=True)
+        self.statusBar().showMessage(
+            "已停用全部顏色（目前直接以原圖辨識，可按「還原」恢復）"
+        )
+        return True
+
+    def restore_disabled_color_rules(self) -> bool:
+        """Restore the exact enabled/disabled states captured before disable_all."""
+        if self._disabled_all_snapshot is None:
+            return False
+        saved = self._disabled_all_snapshot
+        self._disabled_all_snapshot = None
+        for rule in self._config.image_filter.color_rules:
+            rule.enabled = rule.id in saved
+        for rule in self._config.image_filter.color_rules:
+            self._refresh_single_pill(rule.id)
+            editor = self._open_editors.get(rule.id)
+            if editor is not None:
+                editor.sync_from_rule(rule)
+        self._update_color_count_label()
+        self._schedule_filter_update(immediate_preview=True)
+        self.statusBar().showMessage("已還原先前啟用的顏色規則")
+        return True
 
     def _rebuild_color_chips(self) -> None:
-        """Render up to 8 shared target color chips in a compact 2x4 grid."""
-        while self._color_grid.count():
-            item = self._color_grid.takeAt(0)
+        """Render all custom color rules as fixed-size wrapping pills."""
+        self._hide_hover_preview()
+        self._pill_widgets.clear()
+        while self._color_flow.count():
+            item = self._color_flow.takeAt(0)
             widget = item.widget()
             if widget is not None:
                 widget.deleteLater()
 
         rules = self._config.image_filter.color_rules
-        self._lbl_color_count.setText(
-            f"已保留顏色 ({len(rules)} / {MAX_TARGET_COLORS})："
-        )
-        self._btn_add_color.setEnabled(len(rules) < MAX_TARGET_COLORS)
+        self._update_color_count_label()
 
         if not rules:
-            self._selected_color_index = 0
             empty_lbl = QLabel(
                 "尚未設定保留顏色，請點擊「點原圖吸色（放大鏡）」或「＋ 新增顏色...」"
             )
             empty_lbl.setObjectName("hintLabel")
-            self._color_grid.addWidget(empty_lbl, 0, 0, 1, 4)
+            empty_lbl.setStyleSheet(
+                "background: transparent; border: none; color: #94a3b8; padding: 4px;"
+            )
+            self._color_flow.addWidget(empty_lbl)
             return
 
-        if self._selected_color_index >= len(rules):
-            self._selected_color_index = len(rules) - 1
+        for rule in rules:
+            pill = ColorPillWidget(
+                rule,
+                is_editing=rule.id in self._open_editors,
+                is_replacing=self._eyedropper_replace_rule_id == rule.id,
+            )
+            pill.edit_requested.connect(self.open_color_editor)
+            pill.toggle_enabled_requested.connect(self.toggle_color_rule_enabled)
+            pill.context_menu_requested.connect(self._show_color_chip_menu)
+            pill.hover_entered.connect(self._on_pill_hover_entered)
+            pill.hover_left.connect(self._on_pill_hover_left)
+            self._color_flow.addWidget(pill)
+            self._pill_widgets[rule.id] = pill
 
-        for idx, rule in enumerate(rules):
-            r, g, b = rule.rgb
-            h, s, v = rgb_to_hsv_int(r, g, b)
-            is_replacing = self._eyedropper_replace_index == idx
-            is_selected = self._selected_color_index == idx
+    def _refresh_single_pill(self, rule_id: str) -> None:
+        rule = self._find_rule_by_id(rule_id)
+        pill = self._pill_widgets.get(rule_id)
+        if rule is None or pill is None:
+            return
+        pill.update_from_rule(
+            rule,
+            is_editing=rule_id in self._open_editors,
+            is_replacing=self._eyedropper_replace_rule_id == rule_id,
+        )
+        self._update_color_count_label()
+        self._hover_popup.refresh_rule(rule)
 
-            if is_replacing:
-                border_color = "#f59e0b"
-                border_width = "2px"
-                bg_color = "#2a2415"
-            elif is_selected:
-                border_color = "#38bdf8"
-                border_width = "2px"
-                bg_color = "#172b45"
-            else:
-                border_color = "#334155"
-                border_width = "1px"
-                bg_color = "#1e293b"
+    def _on_pill_hover_entered(self, rule_id: str, anchor_widget: object) -> None:
+        if not isinstance(anchor_widget, QWidget):
+            return
+        self._pending_hover_rule_id = rule_id
+        self._pending_hover_anchor = anchor_widget
+        self._hover_timer.start()
 
-            chip = QFrame()
-            chip.setToolTip(
-                f"RGB({r}, {g}, {b})｜HSV({h}°, {s}%, {v}%)\n"
-                "點擊色票可調整此色參數；點擊左側小色塊開調色盤；右鍵更多選項"
-            )
-            chip.setStyleSheet(
-                f"QFrame {{ background-color: {bg_color}; border: {border_width} solid "
-                f"{border_color}; border-radius: 6px; }}"
-            )
-            chip.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-            chip.customContextMenuRequested.connect(
-                lambda pos, i=idx, w=chip: self._show_color_chip_menu(
-                    i, w.mapToGlobal(pos)
-                )
-            )
-            chip_row = QHBoxLayout(chip)
-            chip_row.setContentsMargins(6, 3, 4, 3)
-            chip_row.setSpacing(6)
+    def _on_pill_hover_left(self, rule_id: str) -> None:
+        if self._pending_hover_rule_id == rule_id:
+            self._hover_timer.stop()
+            self._pending_hover_rule_id = None
+            self._pending_hover_anchor = None
+        if self._hover_popup.current_rule_id == rule_id:
+            self._hover_popup.hide()
 
-            swatch_btn = QPushButton()
-            swatch_btn.setFixedSize(20, 18)
-            swatch_btn.setToolTip(
-                f"左鍵：調色盤修改 RGB({r}, {g}, {b})｜右鍵：更多選項（含吸色取代）"
-            )
-            swatch_btn.setStyleSheet(
-                f"background-color: rgb({r}, {g}, {b}); border: 1px solid #94a3b8; "
-                "border-radius: 3px; padding: 0;"
-            )
-            swatch_btn.clicked.connect(
-                lambda _checked=False, i=idx: self._edit_color_at(i)
-            )
-            swatch_btn.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-            swatch_btn.customContextMenuRequested.connect(
-                lambda pos, i=idx, w=swatch_btn: self._show_color_chip_menu(
-                    i, w.mapToGlobal(pos)
-                )
-            )
-            chip_row.addWidget(swatch_btn)
+    def _show_pending_hover_preview(self) -> None:
+        rule_id = self._pending_hover_rule_id
+        anchor = self._pending_hover_anchor
+        if not rule_id or anchor is None:
+            return
+        rule = self._find_rule_by_id(rule_id)
+        if rule is None or not anchor.isVisible():
+            return
+        self._hover_popup.show_for_rule(rule, anchor)
 
-            rgb_btn = QPushButton(f"{r},{g},{b}")
-            rgb_btn.setFlat(True)
-            rgb_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            rgb_btn.setStyleSheet(
-                "QPushButton { border: none; background: transparent; font-size: 11px; "
-                "color: #e2e8f0; text-align: left; padding: 1px 0; }"
-                "QPushButton:hover { color: #ffffff; }"
-            )
-            rgb_btn.clicked.connect(
-                lambda _checked=False, i=idx: self.select_target_color(i)
-            )
-            rgb_btn.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-            rgb_btn.customContextMenuRequested.connect(
-                lambda pos, i=idx, w=rgb_btn: self._show_color_chip_menu(
-                    i, w.mapToGlobal(pos)
-                )
-            )
-            chip_row.addWidget(rgb_btn, stretch=1)
+    def _hide_hover_preview(self) -> None:
+        self._hover_timer.stop()
+        self._pending_hover_rule_id = None
+        self._pending_hover_anchor = None
+        self._hover_popup.hide()
 
-            del_btn = QPushButton("×")
-            del_btn.setObjectName("chipDelBtn")
-            del_btn.setFixedSize(20, 20)
-            del_btn.setToolTip("移除此顏色")
-            del_btn.clicked.connect(
-                lambda _checked=False, i=idx: self._remove_color_at(i)
-            )
-            chip_row.addWidget(del_btn)
-
-            row = idx // 4
-            col = idx % 4
-            self._color_grid.addWidget(chip, row, col)
-
-    def _build_color_chip_menu(self, index: int) -> QMenu:
-        """Create the right-click context menu for an existing target color chip."""
+    def _build_color_chip_menu(self, rule_id: str) -> QMenu:
+        """Create the right-click context menu for a color pill."""
+        rule = self._find_rule_by_id(rule_id)
         menu = QMenu(self)
-        act_select = menu.addAction("選取此顏色調整參數")
-        act_select.triggered.connect(lambda: self.select_target_color(index))
 
-        act_edit = menu.addAction("修改顏色（調色盤）...")
-        act_edit.triggered.connect(lambda: self._edit_color_at(index))
+        act_edit = menu.addAction("編輯 (Edit)...")
+        act_edit.triggered.connect(lambda: self.open_color_editor(rule_id))
 
-        act_eyedrop = menu.addAction("使用吸色工具取代此顏色（放大鏡）")
+        toggle_label = (
+            "停用 (Disable)" if (rule is not None and rule.enabled) else "啟用 (Enable)"
+        )
+        act_toggle = menu.addAction(toggle_label)
+        act_toggle.triggered.connect(lambda: self.toggle_color_rule_enabled(rule_id))
+
+        act_dup = menu.addAction("複製 (Duplicate)")
+        act_dup.triggered.connect(lambda: self.duplicate_color_rule(rule_id))
+
+        act_eyedrop = menu.addAction("使用吸色工具取代（放大鏡）")
         act_eyedrop.triggered.connect(
-            lambda: self._start_eyedropper_replace_at(index)
+            lambda: self._start_eyedropper_replace_rule(rule_id)
         )
 
         menu.addSeparator()
-        act_delete = menu.addAction("刪除此顏色")
-        act_delete.triggered.connect(lambda: self._remove_color_at(index))
+        act_remove = menu.addAction("移除 (Remove)")
+        act_remove.triggered.connect(lambda: self.remove_color_rule(rule_id))
         return menu
 
-    def _show_color_chip_menu(self, index: int, global_pos: QPoint) -> None:
-        if not (0 <= index < len(self._config.image_filter.color_rules)):
+    def _show_color_chip_menu(self, rule_id: str, global_pos: QPoint) -> None:
+        if self._find_rule_by_id(rule_id) is None:
             return
-        menu = self._build_color_chip_menu(index)
+        self._hide_hover_preview()
+        menu = self._build_color_chip_menu(rule_id)
         menu.exec(global_pos)
 
-    def _start_eyedropper_replace_at(self, index: int) -> None:
-        """Enter magnifier eyedropper mode to replace the color at `index`."""
-        if not (0 <= index < len(self._config.image_filter.color_rules)):
+    def open_color_editor(self, rule_id: str) -> ColorRuleEditorWindow | None:
+        """Open (or raise existing) modeless editor window for the specified color rule."""
+        rule = self._find_rule_by_id(rule_id)
+        if rule is None:
+            return None
+        self._hide_hover_preview()
+
+        existing = self._open_editors.get(rule_id)
+        if existing is not None:
+            existing.sync_from_rule(rule)
+            existing.show()
+            existing.raise_()
+            existing.activateWindow()
+            return existing
+
+        editor = ColorRuleEditorWindow(rule, parent=self)
+        editor.rule_changed.connect(self._on_editor_rule_changed)
+        editor.eyedropper_requested.connect(self._start_eyedropper_replace_rule)
+        editor.window_closed.connect(self._on_editor_window_closed)
+
+        # Cascade multiple open editors neatly so they don't stack directly on top of each other
+        offset = (len(self._open_editors) % 6) * 28
+        base_pos = self.frameGeometry().topLeft() + QPoint(80 + offset, 80 + offset)
+        editor.move(base_pos)
+
+        self._open_editors[rule_id] = editor
+        self._refresh_single_pill(rule_id)
+        editor.show()
+        editor.raise_()
+        editor.activateWindow()
+        return editor
+
+    def _on_editor_rule_changed(self, rule_id: str) -> None:
+        self._refresh_single_pill(rule_id)
+        self._schedule_filter_update(immediate_preview=False)
+
+    def _on_editor_window_closed(self, rule_id: str) -> None:
+        self._open_editors.pop(rule_id, None)
+        self._refresh_single_pill(rule_id)
+
+    def _close_color_editor(self, rule_id: str) -> None:
+        editor = self._open_editors.pop(rule_id, None)
+        if editor is not None:
+            try:
+                editor.window_closed.disconnect(self._on_editor_window_closed)
+            except (RuntimeError, TypeError):
+                pass
+            editor.close()
+
+    def _close_all_color_editors(self) -> None:
+        for rule_id in list(self._open_editors.keys()):
+            self._close_color_editor(rule_id)
+
+    def _start_eyedropper_replace_rule(self, rule_id: str) -> None:
+        """Enter magnifier eyedropper mode to replace the color of `rule_id`."""
+        if self._find_rule_by_id(rule_id) is None:
             return
-        self._eyedropper_replace_index = index
-        self._selected_color_index = index
+        self._hide_hover_preview()
+        prev_id = self._eyedropper_replace_rule_id
+        self._eyedropper_replace_rule_id = rule_id
+        if prev_id and prev_id != rule_id:
+            self._refresh_single_pill(prev_id)
         if self._btn_eyedropper.isChecked():
             self._on_eyedropper_toggled(True)
         else:
             self._btn_eyedropper.setChecked(True)
-        self._rebuild_color_chips()
-        self._sync_selected_color_editor()
+        self._refresh_single_pill(rule_id)
+        self.raise_()
+        self.activateWindow()
 
-    def add_target_color(self, r: int, g: int, b: int) -> bool:
-        """Append a shared target RGB color rule (up to MAX_TARGET_COLORS)."""
-        rgb = (int(r), int(g), int(b))
-        rules = self._config.image_filter.color_rules
-        for existing_idx, existing in enumerate(rules):
-            if existing.rgb == rgb:
-                self.select_target_color(existing_idx)
-                self.statusBar().showMessage(f"顏色 RGB({r}, {g}, {b}) 已存在於清單中")
-                return False
-        if len(rules) >= MAX_TARGET_COLORS:
-            self.statusBar().showMessage(
-                f"已達最多 {MAX_TARGET_COLORS} 個自訂顏色上限，請先刪除一個顏色再新增"
-            )
-            return False
-        rules.append(
-            TargetColorRule.from_rgb(
-                rgb, rgb_tolerance=self._config.image_filter.color_tolerance
-            )
-        )
-        self._selected_color_index = len(rules) - 1
+    def add_target_color(
+        self, r: int, g: int, b: int, *, mode: str = "rgb"
+    ) -> ColorFilterRule:
+        """Append a new custom ColorFilterRule (no count limit)."""
+        rule = ColorFilterRule.from_rgb((int(r), int(g), int(b)), mode=mode)
+        self._config.image_filter.color_rules.append(rule)
         self._rebuild_color_chips()
-        self._sync_selected_color_editor()
-        self._refresh_filtered_preview()
-        self._schedule_save_config()
+        self._schedule_filter_update(immediate_preview=True)
+        return rule
+
+    def replace_color_rule_rgb(self, rule_id: str, r: int, g: int, b: int) -> bool:
+        """Replace RGB color of `rule_id` and sync its pill and open editor."""
+        rule = self._find_rule_by_id(rule_id)
+        if rule is None:
+            return False
+        rule.rgb = (int(r), int(g), int(b))
+        rule.reset_hsv_defaults()
+        self._refresh_single_pill(rule_id)
+        editor = self._open_editors.get(rule_id)
+        if editor is not None:
+            editor.sync_from_rule(rule)
+        self._schedule_filter_update(immediate_preview=True)
         return True
 
-    def replace_target_color(self, index: int, r: int, g: int, b: int) -> bool:
-        """Replace target RGB color at `index` safely and refresh smart HSV bounds."""
+    def toggle_color_rule_enabled(self, rule_id: str) -> bool | None:
+        """Toggle enabled/disabled state for `rule_id`. Returns new enabled state."""
+        rule = self._find_rule_by_id(rule_id)
+        if rule is None:
+            return None
+        rule.enabled = not rule.enabled
+        self._refresh_single_pill(rule_id)
+        editor = self._open_editors.get(rule_id)
+        if editor is not None:
+            editor.sync_from_rule(rule)
+        self._schedule_filter_update(immediate_preview=True)
+        state_str = "已啟用" if rule.enabled else "已停用"
+        self.statusBar().showMessage(f"{state_str}顏色 {rule.hex_code}")
+        return rule.enabled
+
+    def duplicate_color_rule(self, rule_id: str) -> ColorFilterRule | None:
+        """Duplicate `rule_id` directly after the original rule with a new unique id."""
+        idx = self._find_rule_index(rule_id)
+        if idx < 0:
+            return None
         rules = self._config.image_filter.color_rules
-        if not (0 <= index < len(rules)):
-            return False
-        new_rgb = (int(r), int(g), int(b))
-        if any(i != index and rule.rgb == new_rgb for i, rule in enumerate(rules)):
-            self.statusBar().showMessage(f"顏色 RGB({r}, {g}, {b}) 已存在於清單中")
-            return False
-        rule = rules[index]
-        rule.rgb = new_rgb
-        rule.reset_hsv_defaults()
-        self._selected_color_index = index
+        cloned = rules[idx].duplicate()
+        rules.insert(idx + 1, cloned)
         self._rebuild_color_chips()
-        self._sync_selected_color_editor()
-        self._refresh_filtered_preview()
-        self._schedule_save_config()
+        self._schedule_filter_update(immediate_preview=True)
+        self.statusBar().showMessage(f"已複製顏色規則 {cloned.hex_code}")
+        return cloned
+
+    def remove_color_rule(self, rule_id: str) -> bool:
+        """Remove `rule_id`, closing any open editor for it."""
+        idx = self._find_rule_index(rule_id)
+        if idx < 0:
+            return False
+        removed = self._config.image_filter.color_rules.pop(idx)
+        self._close_color_editor(rule_id)
+        if self._eyedropper_replace_rule_id == rule_id:
+            self._eyedropper_replace_rule_id = None
+            if self._btn_eyedropper.isChecked():
+                self._btn_eyedropper.setChecked(False)
+        self._rebuild_color_chips()
+        self._schedule_filter_update(immediate_preview=True)
+        self.statusBar().showMessage(f"已移除顏色 {removed.hex_code}")
         return True
 
     def _add_color_via_dialog(self) -> None:
-        if len(self._config.image_filter.color_rules) >= MAX_TARGET_COLORS:
-            return
         chosen = QColorDialog.getColor(QColor(255, 255, 255), self, "新增目標文字顏色")
         if chosen.isValid():
-            self.add_target_color(chosen.red(), chosen.green(), chosen.blue())
-
-    def _edit_color_at(self, index: int) -> None:
-        rules = self._config.image_filter.color_rules
-        if not (0 <= index < len(rules)):
-            return
-        self.select_target_color(index)
-        r, g, b = rules[index].rgb
-        chosen = QColorDialog.getColor(QColor(r, g, b), self, "修改目標文字顏色")
-        if chosen.isValid():
-            self.replace_target_color(
-                index, chosen.red(), chosen.green(), chosen.blue()
+            rule = self.add_target_color(chosen.red(), chosen.green(), chosen.blue())
+            self.statusBar().showMessage(
+                f"已新增顏色 {rule.hex_code}（共 {len(self._config.image_filter.color_rules)} 色）"
             )
 
-    def _remove_color_at(self, index: int) -> None:
-        rules = self._config.image_filter.color_rules
-        if 0 <= index < len(rules):
-            rules.pop(index)
-            if self._eyedropper_replace_index is not None:
-                if self._eyedropper_replace_index == index:
-                    self._eyedropper_replace_index = None
-                    if self._btn_eyedropper.isChecked():
-                        self._btn_eyedropper.setChecked(False)
-                elif self._eyedropper_replace_index > index:
-                    self._eyedropper_replace_index -= 1
-            if not rules:
-                self._selected_color_index = 0
-            elif self._selected_color_index >= len(rules):
-                self._selected_color_index = len(rules) - 1
-            elif self._selected_color_index > index:
-                self._selected_color_index -= 1
-            self._rebuild_color_chips()
-            self._sync_selected_color_editor()
-            self._refresh_filtered_preview()
-            self._schedule_save_config()
-
     def _clear_target_colors(self) -> None:
+        self._close_all_color_editors()
         self._config.image_filter.color_rules.clear()
-        self._selected_color_index = 0
-        self._eyedropper_replace_index = None
+        self._disabled_all_snapshot = None
+        self._eyedropper_replace_rule_id = None
         if self._btn_eyedropper.isChecked():
             self._btn_eyedropper.setChecked(False)
         self._rebuild_color_chips()
-        self._sync_selected_color_editor()
-        self._refresh_filtered_preview()
-        self._schedule_save_config()
+        self._schedule_filter_update(immediate_preview=True)
         self.statusBar().showMessage("已清空自訂保留顏色")
 
     def _on_eyedropper_toggled(self, checked: bool) -> None:
-        if checked and self._config.preview_layout == "processed_only":
-            # Ensure original screenshot is visible so the user can pick from it
-            self._set_preview_layout_tab("raw_only")
+        if checked:
+            self._hide_hover_preview()
+            if self._config.preview_layout == "processed_only":
+                # Ensure original screenshot is visible so the user can pick from it
+                self._set_preview_layout_tab("raw_only")
         self._preview_raw.set_eyedropper_enabled(checked)
         if checked:
-            if self._eyedropper_replace_index is not None:
-                slot_no = self._eyedropper_replace_index + 1
+            if self._eyedropper_replace_rule_id is not None:
+                rule = self._find_rule_by_id(self._eyedropper_replace_rule_id)
+                label = rule.hex_code if rule is not None else self._eyedropper_replace_rule_id
                 self._lbl_raw_title.setText(
-                    f"原始截圖（正在取代第 {slot_no} 個顏色：對準字線左鍵點擊，右鍵或 Esc 取消）"
+                    f"原始截圖（正在取代 {label}：對準字線左鍵點擊，右鍵或 Esc 取消）"
                 )
                 self.statusBar().showMessage(
-                    f"吸色取代模式：請點擊原始截圖上的像素以取代第 {slot_no} 個顏色"
+                    f"吸色取代模式：請點擊原始截圖上的像素以取代 {label}"
                 )
             else:
                 self._lbl_raw_title.setText(
                     "原始截圖（移動滑鼠放大鏡對準字線，左鍵連續吸色，右鍵或 Esc 結束）"
                 )
                 self.statusBar().showMessage(
-                    "吸色放大鏡已開啟：移至原始截圖左鍵可連續加入最多 8 色，右鍵或 Esc 退出"
+                    "吸色放大鏡已開啟：移至原始截圖左鍵可連續新增顏色（無數量上限），右鍵或 Esc 退出"
                 )
         else:
-            had_replace = self._eyedropper_replace_index is not None
-            self._eyedropper_replace_index = None
-            if had_replace:
-                self._rebuild_color_chips()
+            prev_id = self._eyedropper_replace_rule_id
+            self._eyedropper_replace_rule_id = None
+            if prev_id is not None:
+                self._refresh_single_pill(prev_id)
             self._lbl_raw_title.setText("原始截圖")
 
     def _on_color_picked_from_preview(self, r: int, g: int, b: int) -> None:
-        if self._eyedropper_replace_index is not None:
-            idx = self._eyedropper_replace_index
-            self._eyedropper_replace_index = None
-            replaced = self.replace_target_color(idx, r, g, b)
+        if self._eyedropper_replace_rule_id is not None:
+            rule_id = self._eyedropper_replace_rule_id
+            self._eyedropper_replace_rule_id = None
+            replaced = self.replace_color_rule_rgb(rule_id, r, g, b)
             self._btn_eyedropper.setChecked(False)
             if replaced:
                 self.statusBar().showMessage(
-                    f"已使用吸色工具將第 {idx + 1} 個顏色更新為 RGB({r}, {g}, {b})"
+                    f"已使用吸色工具將顏色更新為 {format_rgb_hex(r, g, b)}"
                 )
             return
 
-        added = self.add_target_color(r, g, b)
-        count = len(self._config.image_filter.target_colors)
-        if added:
-            self.statusBar().showMessage(
-                f"已吸取並加入 RGB({r}, {g}, {b})（目前 {count} / {MAX_TARGET_COLORS} 色）"
-            )
-        if count >= MAX_TARGET_COLORS:
-            self._btn_eyedropper.setChecked(False)
+        rule = self.add_target_color(r, g, b)
+        count = len(self._config.image_filter.color_rules)
+        self.statusBar().showMessage(
+            f"已吸取並加入 {rule.hex_code}（目前共 {count} 色）"
+        )
 
     def _refresh_filtered_preview(self) -> None:
         if self._raw_image is None:
@@ -2229,6 +1890,7 @@ class MainWindow(QMainWindow):
         if self._btn_eyedropper.isChecked():
             self._btn_eyedropper.setChecked(False)
 
+        self._hide_hover_preview()
         QToolTip.hideText()
         self._restore_after_overlay = False
         if hide_main_window and self.isVisible():
@@ -2744,6 +2406,7 @@ class MainWindow(QMainWindow):
         super().keyPressEvent(event)
 
     def hide_to_tray(self) -> None:
+        self._hide_hover_preview()
         if self._btn_eyedropper.isChecked():
             self._btn_eyedropper.setChecked(False)
         self.hide()
@@ -2761,6 +2424,10 @@ class MainWindow(QMainWindow):
 
     def quit_application(self) -> None:
         self._force_quit = True
+        self._hide_hover_preview()
+        self._preview_debounce_timer.stop()
+        self._ocr_debounce_timer.stop()
+        self._close_all_color_editors()
         self._preview_raw.set_eyedropper_enabled(False)
         self._persist_config_now()
         self._hotkey_manager.cleanup()
