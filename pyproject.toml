@@ -32,6 +32,9 @@ dependencies = [
 dev = [
     "pytest>=8.0.0",
 ]
+build = [
+    "pyinstaller>=6.0.0",
+]
 
 [project.scripts]
 win-ocr-tts-cli = "win_ocr_tts.app:main"

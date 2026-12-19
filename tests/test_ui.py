@@ -554,3 +554,92 @@ def test_edge_tts_engine_switch_voice_browser_pause_and_save_mp3(
         win.close()
         hotkey_mgr.cleanup()
         worker.shutdown()
+
+
+def test_debug_tab_manual_and_auto_capture_archive(
+    qapp: QApplication, tmp_path: Path
+) -> None:
+    import json
+
+    from PySide6.QtWidgets import QTabWidget
+
+    from win_ocr_tts.capture_archive import get_auto_capture_stats
+
+    worker = WinRTWorker(
+        ocr_modules=_make_mock_ocr_modules(["除 錯 存 檔 測 試"]),
+        tts_modules=_make_mock_tts_modules({}),
+    )
+    worker.start()
+
+    cfg_path = tmp_path / "cfg" / "config.json"
+    cfg = AppConfig()
+    hotkey_mgr = GlobalHotkeyManager(qapp)
+    tray = TrayController(create_app_icon(), qapp)
+    win = MainWindow(
+        config=cfg,
+        worker=worker,
+        hotkey_manager=hotkey_mgr,
+        tray=tray,
+        config_path=cfg_path,
+    )
+
+    try:
+        # 1. Verify Debug tab exists in right-side QTabWidget
+        tabs = win.findChild(QTabWidget)
+        assert tabs is not None
+        tab_titles = [tabs.tabText(i) for i in range(tabs.count())]
+        assert "除錯" in tab_titles
+
+        # 2. Manual save writes before/after PNG + meta.json into chosen directory
+        manual_dir = tmp_path / "manual_exports"
+        bundle = win.save_current_capture_pair(manual_dir)
+        assert bundle is not None
+        assert bundle.before_path.is_file()
+        assert bundle.after_path.is_file()
+        assert bundle.meta_path.is_file()
+        assert cfg.capture_archive.last_manual_dir == str(manual_dir)
+
+        # 3. Enable auto-save, set custom count/MB limits, run a real capture OCR
+        assert cfg.capture_archive.auto_save is False
+        win._chk_auto_save_captures.setChecked(True)
+        win._spin_auto_save_max_count.setValue(25)
+        win._spin_auto_save_max_mb.setValue(80)
+        assert cfg.capture_archive.auto_save is True
+        assert cfg.capture_archive.max_count == 25
+        assert cfg.capture_archive.max_mb == 80
+
+        sample = Image.new("RGB", (64, 32), (240, 240, 240))
+        win._set_captured_image(
+            sample, run_ocr=True, speak_after=False, allow_auto_save=True
+        )
+        for _ in range(100):
+            qapp.processEvents()
+            count, _ = get_auto_capture_stats(win.get_auto_save_dir())
+            if count >= 1:
+                break
+            time.sleep(0.02)
+
+        auto_dir = win.get_auto_save_dir()
+        count, total_bytes = get_auto_capture_stats(auto_dir)
+        assert count == 1
+        assert total_bytes > 0
+        meta_files = list(auto_dir.glob("*_auto_meta.json"))
+        assert len(meta_files) == 1
+        meta = json.loads(meta_files[0].read_text(encoding="utf-8"))
+        assert meta["ocr_text"] == "除錯存檔測試"
+        assert "1 筆" in win._lbl_auto_save_stats.text()
+        assert "上限 25 筆 / 80 MB" in win._lbl_auto_save_stats.text()
+        assert win._btn_clear_auto_captures.isEnabled()
+
+        # 4. Clear auto-saved captures removes auto files but keeps manual exports
+        removed, _ = win.clear_auto_saved_captures()
+        assert removed == 1
+        assert get_auto_capture_stats(auto_dir) == (0, 0)
+        assert "0 筆" in win._lbl_auto_save_stats.text()
+        assert not win._btn_clear_auto_captures.isEnabled()
+        assert bundle.before_path.is_file()
+    finally:
+        win._force_quit = True
+        win.close()
+        hotkey_mgr.cleanup()
+        worker.shutdown()

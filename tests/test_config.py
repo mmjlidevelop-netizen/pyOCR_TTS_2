@@ -241,3 +241,31 @@ def test_normalization_clamps_out_of_range_and_fixes_inverted_ranges() -> None:
     assert second.mode == "hsv"
     assert cfg.preview_layout == "vertical"
     assert cfg.default_region is None
+
+
+def test_capture_archive_settings_defaults_clamping_and_roundtrip(tmp_path: Path) -> None:
+    default_cfg = AppConfig()
+    assert default_cfg.capture_archive.auto_save is False
+    assert default_cfg.capture_archive.max_count == 50
+    assert default_cfg.capture_archive.max_mb == 100
+
+    clamped = AppConfig.from_dict(
+        {
+            "capture_archive": {
+                "auto_save": True,
+                "save_dir": "  C:/tmp/shots  ",
+                "max_count": 99999,
+                "max_mb": 1,
+                "last_manual_dir": "  D:/manual  ",
+            }
+        }
+    )
+    assert clamped.capture_archive.auto_save is True
+    assert clamped.capture_archive.save_dir == "C:/tmp/shots"
+    assert clamped.capture_archive.max_count == 1000
+    assert clamped.capture_archive.max_mb == 5
+    assert clamped.capture_archive.last_manual_dir == "D:/manual"
+
+    cfg_path = tmp_path / "cfg.json"
+    save_config(clamped, cfg_path)
+    assert load_config(cfg_path) == clamped

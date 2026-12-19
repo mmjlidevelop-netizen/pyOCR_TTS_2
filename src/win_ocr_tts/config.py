@@ -480,6 +480,43 @@ class HotkeySettings:
 
 
 @dataclass
+class CaptureArchiveSettings:
+    """Before/After screenshot archive & auto-save debug settings."""
+
+    auto_save: bool = False
+    save_dir: str = ""
+    max_count: int = 50
+    max_mb: int = 100
+    last_manual_dir: str = ""
+
+    def normalized(self) -> CaptureArchiveSettings:
+        return CaptureArchiveSettings(
+            auto_save=bool(self.auto_save),
+            save_dir=str(self.save_dir or "").strip(),
+            max_count=_clamp_int(self.max_count, 1, 1000),
+            max_mb=_clamp_int(self.max_mb, 5, 2048),
+            last_manual_dir=str(self.last_manual_dir or "").strip(),
+        )
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any] | None) -> CaptureArchiveSettings:
+        if not isinstance(data, dict):
+            return cls()
+        defaults = cls()
+        return cls(
+            auto_save=bool(data.get("auto_save", defaults.auto_save)),
+            save_dir=str(data.get("save_dir", defaults.save_dir)),
+            max_count=_clamp_int(
+                data.get("max_count", defaults.max_count), 1, 1000
+            ),
+            max_mb=_clamp_int(data.get("max_mb", defaults.max_mb), 5, 2048),
+            last_manual_dir=str(
+                data.get("last_manual_dir", defaults.last_manual_dir)
+            ),
+        ).normalized()
+
+
+@dataclass
 class AppConfig:
     """Top-level persistent application configuration."""
 
@@ -488,6 +525,9 @@ class AppConfig:
     tts: TtsSettings = field(default_factory=TtsSettings)
     image_filter: ImageFilterSettings = field(default_factory=ImageFilterSettings)
     hotkeys: HotkeySettings = field(default_factory=HotkeySettings)
+    capture_archive: CaptureArchiveSettings = field(
+        default_factory=CaptureArchiveSettings
+    )
     default_region: CaptureRegion | None = None
     minimize_to_tray: bool = True
     start_minimized: bool = False
@@ -516,6 +556,9 @@ class AppConfig:
             tts=TtsSettings.from_dict(data.get("tts")),
             image_filter=ImageFilterSettings.from_dict(data.get("image_filter")),
             hotkeys=HotkeySettings.from_dict(data.get("hotkeys")),
+            capture_archive=CaptureArchiveSettings.from_dict(
+                data.get("capture_archive")
+            ),
             default_region=CaptureRegion.from_dict(data.get("default_region")),
             minimize_to_tray=bool(
                 data.get("minimize_to_tray", defaults.minimize_to_tray)

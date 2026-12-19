@@ -6,10 +6,11 @@ from importlib import resources
 from pathlib import Path
 
 from PIL import Image
-from PySide6.QtCore import QEvent, QObject, QPoint, QRect, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QObject, QPoint, QRect, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import (
     QCloseEvent,
     QColor,
+    QDesktopServices,
     QFont,
     QGuiApplication,
     QKeyEvent,
@@ -58,12 +59,21 @@ from ..capture import (
     flush_dwm,
     set_window_transitions_disabled,
 )
+from ..capture_archive import (
+    SavedCaptureBundle,
+    clear_auto_captures,
+    get_auto_capture_stats,
+    prune_auto_captures,
+    resolve_capture_save_dir,
+    save_capture_pair,
+)
 from ..config import (
     DEFAULT_EDGE_VOICE_ID,
     AppConfig,
     CaptureRegion,
     ColorFilterRule,
     HotkeySettings,
+    ImageFilterSettings,
     format_rgb_hex,
     get_default_config_path,
     load_config_strict,
@@ -78,6 +88,7 @@ from ..worker import WinRTWorker
 from .color_pill import ColorFilterHoverPopup, ColorPillWidget, FlowLayout
 from .color_rule_editor import ColorRuleEditorWindow
 from .overlay import RegionSelectorOverlay, pil_to_qpixmap
+from .scrub_spinbox import ScrubLabel, ScrubSpinBox
 from .tray import TrayController
 from .voice_browser_dialog import EdgeVoiceBrowserDialog
 
@@ -566,6 +577,8 @@ class MainWindow(QMainWindow):
 
         self._raw_image: Image.Image | None = None
         self._processed_image: Image.Image | None = None
+        self._last_ocr_result: OcrResult | None = None
+        self._pending_auto_save_ctx: tuple[Image.Image, Image.Image, ImageFilterSettings] | None = None
         self._active_overlay: RegionSelectorOverlay | None = None
         self._overlay_pending = False
         self._restore_after_overlay = False
@@ -884,6 +897,7 @@ class MainWindow(QMainWindow):
         tabs.addTab(self._build_ocr_tab(), "OCR 結果")
         tabs.addTab(self._build_tts_tab(), "TTS 語音設定")
         tabs.addTab(self._build_hotkey_tray_tab(), "快捷鍵與設定")
+        tabs.addTab(self._build_debug_tab(), "除錯")
         return tabs
 
     def _build_ocr_tab(self) -> QWidget:
@@ -1106,6 +1120,141 @@ class MainWindow(QMainWindow):
         layout.addStretch(1)
         return tab
 
+    def _build_debug_tab(self) -> QWidget:
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+        layout.setSpacing(10)
+
+        # 1. Manual Before/After save
+        manual_group = QGroupBox("手動保存截圖（Before / After）")
+        manual_layout = QVBoxLayout(manual_group)
+        manual_layout.setSpacing(6)
+
+        manual_hint = QLabel(
+            "將目前的原始截圖（before.png）、濾鏡處理後截圖（after.png）以及 OCR 結果與濾鏡設定（meta.json）"
+            "無損存檔。每次點擊都會彈出資料夾選擇視窗。"
+        )
+        manual_hint.setObjectName("hintLabel")
+        manual_hint.setWordWrap(True)
+        manual_layout.addWidget(manual_hint)
+
+        manual_row = QHBoxLayout()
+        self._btn_save_capture_pair = QPushButton("儲存目前截圖 (Before / After)...")
+        self._btn_save_capture_pair.setObjectName("primaryBtn")
+        self._btn_save_capture_pair.clicked.connect(self._save_capture_pair_dialog)
+        manual_row.addWidget(self._btn_save_capture_pair)
+        manual_row.addStretch(1)
+        manual_layout.addLayout(manual_row)
+
+        self._lbl_manual_save_status = QLabel("")
+        self._lbl_manual_save_status.setObjectName("hintLabel")
+        self._lbl_manual_save_status.setWordWrap(True)
+        manual_layout.addWidget(self._lbl_manual_save_status)
+        layout.addWidget(manual_group)
+
+        # 2. Automatic bounded Before/After archiving
+        auto_group = QGroupBox("自動保存（抓偶發 OCR 異常）")
+        auto_layout = QVBoxLayout(auto_group)
+        auto_layout.setSpacing(8)
+
+        self._chk_auto_save_captures = QCheckBox(
+            "自動保存每次截圖的 Before / After 與 OCR 結果"
+        )
+        self._chk_auto_save_captures.toggled.connect(
+            self._on_capture_archive_setting_changed
+        )
+        auto_layout.addWidget(self._chk_auto_save_captures)
+
+        limits_row = QHBoxLayout()
+        limits_row.setSpacing(6)
+        self._spin_auto_save_max_count = ScrubSpinBox(
+            1, 1000, 50, suffix=" 筆", fast_step=10
+        )
+        self._spin_auto_save_max_count.valueChanged.connect(
+            self._on_capture_archive_setting_changed
+        )
+        limits_row.addWidget(
+            ScrubLabel(
+                "最多保留",
+                self._spin_auto_save_max_count,
+                on_double_click=lambda: self._spin_auto_save_max_count.setValue(50),
+            )
+        )
+        limits_row.addWidget(self._spin_auto_save_max_count)
+        limits_row.addSpacing(10)
+
+        self._spin_auto_save_max_mb = ScrubSpinBox(
+            5, 2048, 100, suffix=" MB", fast_step=10
+        )
+        self._spin_auto_save_max_mb.valueChanged.connect(
+            self._on_capture_archive_setting_changed
+        )
+        limits_row.addWidget(
+            ScrubLabel(
+                "空間上限",
+                self._spin_auto_save_max_mb,
+                on_double_click=lambda: self._spin_auto_save_max_mb.setValue(100),
+            )
+        )
+        limits_row.addWidget(self._spin_auto_save_max_mb)
+        limits_row.addStretch(1)
+        auto_layout.addLayout(limits_row)
+
+        dir_row = QHBoxLayout()
+        dir_row.setSpacing(6)
+        dir_row.addWidget(QLabel("保存路徑："))
+        self._edit_auto_save_dir = QLineEdit()
+        self._edit_auto_save_dir.setReadOnly(True)
+        dir_row.addWidget(self._edit_auto_save_dir, stretch=1)
+        auto_layout.addLayout(dir_row)
+
+        dir_btn_row = QHBoxLayout()
+        dir_btn_row.setSpacing(8)
+        self._btn_browse_auto_save_dir = QPushButton("變更...")
+        self._btn_browse_auto_save_dir.clicked.connect(self._choose_auto_save_dir)
+        dir_btn_row.addWidget(self._btn_browse_auto_save_dir)
+
+        self._btn_reset_auto_save_dir = QPushButton("預設")
+        self._btn_reset_auto_save_dir.setToolTip("還原為預設自動保存路徑")
+        self._btn_reset_auto_save_dir.clicked.connect(self._reset_auto_save_dir)
+        dir_btn_row.addWidget(self._btn_reset_auto_save_dir)
+        dir_btn_row.addStretch(1)
+        auto_layout.addLayout(dir_btn_row)
+
+        auto_actions = QHBoxLayout()
+        auto_actions.setSpacing(8)
+        self._btn_open_auto_save_dir = QPushButton("開啟自動保存資料夾")
+        self._btn_open_auto_save_dir.clicked.connect(self._open_auto_save_dir)
+        auto_actions.addWidget(self._btn_open_auto_save_dir)
+
+        self._btn_clear_auto_captures = QPushButton("清空自動保存")
+        self._btn_clear_auto_captures.setObjectName("dangerBtn")
+        self._btn_clear_auto_captures.setToolTip(
+            "僅刪除自動保存的 *_auto_* 檔案，不影響手動保存的截圖"
+        )
+        self._btn_clear_auto_captures.clicked.connect(self.clear_auto_saved_captures)
+        auto_actions.addWidget(self._btn_clear_auto_captures)
+        auto_actions.addStretch(1)
+        auto_layout.addLayout(auto_actions)
+
+        self._lbl_auto_save_stats = QLabel("")
+        self._lbl_auto_save_stats.setObjectName("hintLabel")
+        self._lbl_auto_save_stats.setWordWrap(True)
+        auto_layout.addWidget(self._lbl_auto_save_stats)
+        layout.addWidget(auto_group)
+
+        # 3. Last OCR diagnostic status
+        diag_group = QGroupBox("最近一次 OCR 診斷")
+        diag_layout = QVBoxLayout(diag_group)
+        self._lbl_debug_last_ocr = QLabel("尚未執行 OCR")
+        self._lbl_debug_last_ocr.setObjectName("hintLabel")
+        self._lbl_debug_last_ocr.setWordWrap(True)
+        diag_layout.addWidget(self._lbl_debug_last_ocr)
+        layout.addWidget(diag_group)
+
+        layout.addStretch(1)
+        return tab
+
     @staticmethod
     def _make_slider(
         minimum: int, maximum: int, value: int, initial_text: str | None = None
@@ -1178,6 +1327,13 @@ class MainWindow(QMainWindow):
             self._chk_min_to_tray.setChecked(self._config.minimize_to_tray)
             self._chk_start_min.setChecked(self._config.start_minimized)
             self._update_default_region_label()
+
+            arc = self._config.capture_archive.normalized()
+            self._config.capture_archive = arc
+            self._chk_auto_save_captures.setChecked(arc.auto_save)
+            self._spin_auto_save_max_count.setValue(arc.max_count)
+            self._spin_auto_save_max_mb.setValue(arc.max_mb)
+            self._refresh_capture_archive_ui()
         finally:
             self._updating_ui = False
 
@@ -2007,7 +2163,9 @@ class MainWindow(QMainWindow):
     def _on_interactive_capture_selected(
         self, _region: CaptureRegion, cropped: Image.Image
     ) -> None:
-        self._set_captured_image(cropped, run_ocr=True, speak_after=True)
+        self._set_captured_image(
+            cropped, run_ocr=True, speak_after=True, allow_auto_save=True
+        )
 
     def _on_default_region_selected(
         self, region: CaptureRegion, cropped: Image.Image
@@ -2036,7 +2194,9 @@ class MainWindow(QMainWindow):
             self._on_worker_error(f"預設區域截圖失敗: {exc}")
             return
 
-        self._set_captured_image(img, run_ocr=True, speak_after=True)
+        self._set_captured_image(
+            img, run_ocr=True, speak_after=True, allow_auto_save=True
+        )
 
     def _load_default_test_image(self) -> None:
         """Load the built-in color-space calibration chart on startup for filter tuning."""
@@ -2054,11 +2214,24 @@ class MainWindow(QMainWindow):
         self._set_captured_image(loaded, run_ocr=False, speak_after=False)
 
     def _set_captured_image(
-        self, image: Image.Image, run_ocr: bool, speak_after: bool
+        self,
+        image: Image.Image,
+        run_ocr: bool,
+        speak_after: bool,
+        *,
+        allow_auto_save: bool = False,
     ) -> None:
         self._raw_image = image
         self._processed_image = process_image(image, self._config.image_filter)
         if run_ocr and self._processed_image is not None:
+            if allow_auto_save and self._config.capture_archive.auto_save:
+                self._pending_auto_save_ctx = (
+                    self._raw_image,
+                    self._processed_image,
+                    self._config.image_filter.normalized(),
+                )
+            else:
+                self._pending_auto_save_ctx = None
             # Launch OCR + TTS immediately before QPixmap conversion/scaling on GUI thread
             self._submit_ocr_pipeline(self._processed_image, speak_after=speak_after)
             raw_ref = self._raw_image
@@ -2067,6 +2240,7 @@ class MainWindow(QMainWindow):
                 0, lambda: self._render_captured_previews(raw_ref, proc_ref)
             )
         else:
+            self._pending_auto_save_ctx = None
             self._render_captured_previews(self._raw_image, self._processed_image)
 
     def _render_captured_previews(
@@ -2233,13 +2407,204 @@ class MainWindow(QMainWindow):
         self._schedule_save_config()
 
     def _on_ocr_finished(self, result: OcrResult) -> None:
+        self._last_ocr_result = result
         self._txt_ocr_result.setPlainText(result.text)
+        fallback_note = "｜已自動抗鋸齒重試" if result.used_fallback else ""
         if result.text.strip():
             self.statusBar().showMessage(
-                f"OCR 辨識完成（{len(result.text)} 字，語系：{result.language or '自動'}）"
+                f"OCR 辨識完成（{len(result.text)} 字，語系：{result.language or '自動'}{fallback_note}）"
             )
         else:
-            self.statusBar().showMessage("OCR 完成，但未辨識到任何文字（可嘗試微調影像濾鏡）")
+            self.statusBar().showMessage(
+                f"OCR 完成，但未辨識到任何文字（可嘗試微調影像濾鏡{fallback_note}）"
+            )
+
+        size_str = (
+            f"{self._processed_image.width}×{self._processed_image.height}"
+            if self._processed_image is not None
+            else "-"
+        )
+        mode_str = "抗鋸齒重試 (Fallback)" if result.used_fallback else "標準 (Pass 1)"
+        self._lbl_debug_last_ocr.setText(
+            f"尺寸：{size_str}｜語系：{result.language or '自動'}｜"
+            f"字數：{len(result.text)}｜路徑：{mode_str}"
+        )
+
+        auto_ctx = self._pending_auto_save_ctx
+        self._pending_auto_save_ctx = None
+        if auto_ctx is not None and self._config.capture_archive.auto_save:
+            raw_img, proc_img, flt_snapshot = auto_ctx
+            self._auto_save_capture_pair(raw_img, proc_img, flt_snapshot, result)
+
+    # ------------------------------------------------------------------
+    # Debug Tab: Before/After Capture Saving & Auto-Save Management
+    # ------------------------------------------------------------------
+
+    def get_auto_save_dir(self) -> Path:
+        """Return the effective directory used for automatic debug capture saving."""
+        return resolve_capture_save_dir(
+            self._config.capture_archive.save_dir,
+            config_dir=self._config_dir,
+        )
+
+    def _refresh_capture_archive_ui(self) -> None:
+        save_dir = self.get_auto_save_dir()
+        self._edit_auto_save_dir.setText(str(save_dir))
+        self._edit_auto_save_dir.setToolTip(str(save_dir))
+        arc = self._config.capture_archive.normalized()
+        count, total_bytes = get_auto_capture_stats(save_dir)
+        mb = total_bytes / (1024.0 * 1024.0)
+        self._lbl_auto_save_stats.setText(
+            f"目前自動保存：{count} 筆 / {mb:.2f} MB（上限 {arc.max_count} 筆 / {arc.max_mb} MB）"
+        )
+        self._btn_clear_auto_captures.setEnabled(count > 0)
+
+    def _on_capture_archive_setting_changed(self, *_args) -> None:
+        if self._updating_ui:
+            return
+        arc = self._config.capture_archive
+        arc.auto_save = self._chk_auto_save_captures.isChecked()
+        arc.max_count = self._spin_auto_save_max_count.value()
+        arc.max_mb = self._spin_auto_save_max_mb.value()
+        self._config.capture_archive = arc.normalized()
+        prune_auto_captures(
+            self.get_auto_save_dir(),
+            max_count=self._config.capture_archive.max_count,
+            max_mb=self._config.capture_archive.max_mb,
+        )
+        self._refresh_capture_archive_ui()
+        self._schedule_save_config()
+
+    def _choose_auto_save_dir(self) -> None:
+        current = self.get_auto_save_dir()
+        start_dir = str(current if current.exists() else current.parent)
+        chosen = QFileDialog.getExistingDirectory(
+            self, "選擇自動保存資料夾", start_dir
+        )
+        if not chosen:
+            return
+        self._config.capture_archive.save_dir = chosen
+        self._config.capture_archive = self._config.capture_archive.normalized()
+        self._refresh_capture_archive_ui()
+        self._persist_config_now()
+        self.statusBar().showMessage(f"已變更自動保存路徑：{chosen}")
+
+    def _reset_auto_save_dir(self) -> None:
+        self._config.capture_archive.save_dir = ""
+        self._config.capture_archive = self._config.capture_archive.normalized()
+        self._refresh_capture_archive_ui()
+        self._persist_config_now()
+        self.statusBar().showMessage(
+            f"已還原預設自動保存路徑：{self.get_auto_save_dir()}"
+        )
+
+    def _open_auto_save_dir(self) -> None:
+        save_dir = self.get_auto_save_dir()
+        try:
+            save_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            QMessageBox.warning(self, "無法開啟資料夾", str(exc))
+            return
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(save_dir)))
+
+    def clear_auto_saved_captures(self) -> tuple[int, int]:
+        """Delete all auto-saved Before/After captures and refresh usage statistics."""
+        save_dir = self.get_auto_save_dir()
+        removed_count, removed_bytes = clear_auto_captures(save_dir)
+        self._refresh_capture_archive_ui()
+        mb = removed_bytes / (1024.0 * 1024.0)
+        if removed_count > 0:
+            self.statusBar().showMessage(
+                f"已清空 {removed_count} 筆自動保存截圖（釋放 {mb:.2f} MB）"
+            )
+        else:
+            self.statusBar().showMessage("自動保存資料夾目前沒有可清空的檔案")
+        return removed_count, removed_bytes
+
+    def save_current_capture_pair(
+        self, target_dir: Path
+    ) -> SavedCaptureBundle | None:
+        """Save the current raw & processed preview images + OCR metadata into ``target_dir``."""
+        if self._raw_image is None:
+            self.statusBar().showMessage("目前沒有可保存的截圖")
+            return None
+        bundle = save_capture_pair(
+            save_dir=target_dir,
+            before_image=self._raw_image,
+            after_image=self._processed_image,
+            source="manual",
+            ocr_text=self._txt_ocr_result.toPlainText(),
+            ocr_language=(
+                self._last_ocr_result.language
+                if self._last_ocr_result is not None
+                else self._config.ocr_language
+            ),
+            used_fallback=(
+                self._last_ocr_result.used_fallback
+                if self._last_ocr_result is not None
+                else False
+            ),
+            filter_settings=self._config.image_filter.normalized(),
+        )
+        self._config.capture_archive.last_manual_dir = str(target_dir)
+        self._schedule_save_config()
+        self._lbl_manual_save_status.setText(
+            f"已儲存：{bundle.stem}_before.png / _after.png / _meta.json\n位置：{target_dir}"
+        )
+        self.statusBar().showMessage(
+            f"已儲存截圖 Before/After：{bundle.before_path.name}（{target_dir}）"
+        )
+        self._refresh_capture_archive_ui()
+        return bundle
+
+    def _save_capture_pair_dialog(self) -> None:
+        if self._raw_image is None:
+            self.statusBar().showMessage("目前沒有可保存的截圖")
+            return
+        last_dir = self._config.capture_archive.last_manual_dir
+        if last_dir and Path(last_dir).is_dir():
+            start_dir = last_dir
+        else:
+            auto_dir = self.get_auto_save_dir()
+            start_dir = str(auto_dir if auto_dir.is_dir() else auto_dir.parent)
+        chosen = QFileDialog.getExistingDirectory(
+            self, "選擇保存截圖（Before / After）的資料夾", start_dir
+        )
+        if not chosen:
+            return
+        try:
+            self.save_current_capture_pair(Path(chosen))
+        except Exception as exc:
+            QMessageBox.warning(self, "儲存截圖失敗", str(exc))
+
+    def _auto_save_capture_pair(
+        self,
+        raw_img: Image.Image,
+        proc_img: Image.Image,
+        filter_snapshot: ImageFilterSettings,
+        result: OcrResult,
+    ) -> None:
+        save_dir = self.get_auto_save_dir()
+        arc = self._config.capture_archive.normalized()
+        try:
+            save_capture_pair(
+                save_dir=save_dir,
+                before_image=raw_img,
+                after_image=proc_img,
+                source="auto",
+                ocr_text=result.text,
+                ocr_language=result.language,
+                used_fallback=result.used_fallback,
+                filter_settings=filter_snapshot,
+            )
+            prune_auto_captures(
+                save_dir,
+                max_count=arc.max_count,
+                max_mb=arc.max_mb,
+            )
+            self._refresh_capture_archive_ui()
+        except Exception as exc:
+            self.statusBar().showMessage(f"自動保存截圖失敗：{exc}")
 
     def _on_tts_started(self, text: str) -> None:
         self._set_playback_controls(speaking=True, paused=False)

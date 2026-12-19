@@ -308,3 +308,167 @@ def test_worker_end_to_end_ocr_and_edge_tts() -> None:
         assert len(edge_records["played_chunks"]) == 1
     finally:
         worker.shutdown()
+
+
+def _make_sequence_ocr_modules(
+    responses: list[list[tuple[str, tuple[float, float, float, float]]]],
+) -> tuple[dict[str, Any], list[int]]:
+    """Create mock WinRT OCR modules returning sequential word-boxed responses."""
+    calls: list[int] = []
+
+    class FakeLanguage:
+        def __init__(self, tag: str, display_name: str | None = None) -> None:
+            self.language_tag = tag
+            self.display_name = display_name or tag
+
+    class FakeStream:
+        def __init__(self) -> None:
+            self.data = bytearray()
+            self.position = 0
+
+        def seek(self, pos: int) -> None:
+            self.position = pos
+
+    class FakeDataWriter:
+        def __init__(self, stream: FakeStream) -> None:
+            self._stream = stream
+
+        def write_bytes(self, data: bytes) -> None:
+            self._stream.data.extend(data)
+
+        async def store_async(self) -> int:
+            return len(self._stream.data)
+
+        async def flush_async(self) -> bool:
+            return True
+
+        def detach_stream(self) -> FakeStream:
+            return self._stream
+
+    class FakeBitmapDecoder:
+        @classmethod
+        async def create_async(cls, stream: FakeStream) -> FakeBitmapDecoder:
+            return cls()
+
+        async def get_software_bitmap_async(self) -> object:
+            return object()
+
+    class FakeOcrEngine:
+        max_image_dimension = 2600
+        available_recognizer_languages = [FakeLanguage("zh-Hant-TW", "中文(繁體)")]
+
+        def __init__(self, lang: FakeLanguage) -> None:
+            self.recognizer_language = lang
+
+        @classmethod
+        def is_language_supported(cls, lang: FakeLanguage) -> bool:
+            return True
+
+        @classmethod
+        def try_create_from_language(cls, lang: FakeLanguage) -> FakeOcrEngine:
+            return cls(lang)
+
+        @classmethod
+        def try_create_from_user_profile_languages(cls) -> FakeOcrEngine:
+            return cls(cls.available_recognizer_languages[0])
+
+        async def recognize_async(self, _bitmap: object) -> Any:
+            idx = len(calls)
+            calls.append(idx)
+            spec = responses[min(idx, len(responses) - 1)]
+            if not spec:
+                return SimpleNamespace(lines=[], text="")
+            words = [
+                SimpleNamespace(
+                    text=txt,
+                    bounding_rect=SimpleNamespace(x=r[0], y=r[1], width=r[2], height=r[3]),
+                )
+                for txt, r in spec
+            ]
+            line_text = " ".join(txt for txt, _ in spec)
+            return SimpleNamespace(
+                lines=[SimpleNamespace(text=line_text, words=words)],
+                text=line_text,
+            )
+
+    return (
+        {
+            "Language": FakeLanguage,
+            "BitmapDecoder": FakeBitmapDecoder,
+            "OcrEngine": FakeOcrEngine,
+            "DataWriter": FakeDataWriter,
+            "InMemoryRandomAccessStream": FakeStream,
+        },
+        calls,
+    )
+
+
+def _make_wide_binary_text_strip() -> Image.Image:
+    """Create a white-bg 1000x160 image with a wide dark ink band (x=100..900)."""
+    import numpy as np
+
+    arr = np.full((160, 1000, 3), 255, dtype=np.uint8)
+    arr[45:95, 100:900] = 0
+    return Image.fromarray(arr, mode="RGB")
+
+
+def test_ocr_coverage_fallback_recovers_collapsed_result() -> None:
+    img = _make_wide_binary_text_strip()
+    mods, calls = _make_sequence_ocr_modules(
+        [
+            # Pass 1 collapses to vertical "力 又" (width 20 out of 800 = 2.5%)
+            [("力", (400, 45, 20, 18)), ("又", (400, 65, 20, 18))],
+            # Pass 2 (softened AA) recovers full horizontal line (width 800 = 100%)
+            [("測", (100, 45, 40, 40)), ("試", (860, 45, 40, 40))],
+        ]
+    )
+    res = asyncio.run(ocr_pil_image_async(img, language="zh-Hant-TW", winrt_modules=mods))
+    assert len(calls) == 2
+    assert res.text == "測試"
+    assert res.used_fallback is True
+
+
+def test_ocr_high_coverage_does_not_retry() -> None:
+    img = _make_wide_binary_text_strip()
+    mods, calls = _make_sequence_ocr_modules(
+        [
+            [("完", (100, 45, 40, 40)), ("整", (860, 45, 40, 40))],
+        ]
+    )
+    res = asyncio.run(ocr_pil_image_async(img, language="zh-Hant-TW", winrt_modules=mods))
+    assert len(calls) == 1
+    assert res.text == "完整"
+    assert res.used_fallback is False
+
+
+def test_ocr_real_winrt_56px_binary_regression() -> None:
+    import sys
+
+    if sys.platform != "win32":
+        pytest.skip("Windows-only WinRT OCR regression test")
+    try:
+        langs = list_ocr_languages()
+    except Exception:
+        pytest.skip("WinRT OCR unavailable")
+    zh_tags = [l.tag for l in langs if l.tag.lower().startswith("zh-hant")]
+    if not zh_tags:
+        pytest.skip("No zh-Hant Windows OCR language pack installed")
+
+    import numpy as np
+    from PIL import ImageDraw, ImageFont
+
+    try:
+        font = ImageFont.truetype("msjh.ttc", 56)
+    except OSError:
+        pytest.skip("msjh.ttc not available")
+
+    canvas = Image.new("RGB", (1200, 168), (255, 255, 255))
+    draw = ImageDraw.Draw(canvas)
+    draw.text((40, 28), "測試文字：今天天氣真好！", fill=(0, 0, 0), font=font)
+    gray = np.asarray(canvas.convert("L"))
+    binary = np.where(gray < 140, 0, 255).astype(np.uint8)
+    binary_img = Image.fromarray(np.stack([binary] * 3, axis=-1), mode="RGB")
+
+    res = asyncio.run(ocr_pil_image_async(binary_img, language=zh_tags[0]))
+    assert "測試文字" in res.text
+    assert "今天天氣真好" in res.text
