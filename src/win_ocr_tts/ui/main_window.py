@@ -74,10 +74,16 @@ from ..config import (
     ColorFilterRule,
     HotkeySettings,
     ImageFilterSettings,
+    delete_named_preset,
     format_rgb_hex,
     get_default_config_path,
+    get_presets_dir,
+    list_named_presets,
     load_config_strict,
+    load_named_preset,
     save_config,
+    save_named_preset,
+    validate_preset_name,
 )
 from ..edge_voices import EdgeVoiceEntry, load_edge_voices
 from ..hotkeys import GlobalHotkeyManager
@@ -1042,6 +1048,11 @@ class MainWindow(QMainWindow):
         return tab
 
     def _build_hotkey_tray_tab(self) -> QWidget:
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+
         tab = QWidget()
         layout = QVBoxLayout(tab)
         layout.setSpacing(10)
@@ -1094,6 +1105,48 @@ class MainWindow(QMainWindow):
         tray_layout.addWidget(btn_clear_region, alignment=Qt.AlignmentFlag.AlignLeft)
         layout.addWidget(tray_group)
 
+        # System-managed Named Presets (Save / Load) Group
+        preset_group = QGroupBox("保存設定／載入設定（預設集）")
+        preset_layout = QVBoxLayout(preset_group)
+        preset_layout.setSpacing(8)
+
+        save_row = QHBoxLayout()
+        save_row.setSpacing(6)
+        self._edit_preset_name = QLineEdit()
+        self._edit_preset_name.setPlaceholderText("輸入設定名稱（例如：遊戲A、動畫字幕）")
+        self._edit_preset_name.returnPressed.connect(self._on_save_preset_clicked)
+        save_row.addWidget(self._edit_preset_name, stretch=1)
+
+        self._btn_save_preset = QPushButton("保存設定")
+        self._btn_save_preset.setObjectName("primaryBtn")
+        self._btn_save_preset.clicked.connect(self._on_save_preset_clicked)
+        save_row.addWidget(self._btn_save_preset)
+        preset_layout.addLayout(save_row)
+
+        load_row = QHBoxLayout()
+        load_row.setSpacing(6)
+        self._combo_presets = QComboBox()
+        load_row.addWidget(self._combo_presets, stretch=1)
+
+        self._btn_load_preset = QPushButton("載入設定")
+        self._btn_load_preset.clicked.connect(self._on_load_preset_clicked)
+        load_row.addWidget(self._btn_load_preset)
+
+        self._btn_delete_preset = QPushButton("刪除")
+        self._btn_delete_preset.setObjectName("dangerBtn")
+        self._btn_delete_preset.setToolTip("刪除下拉選單中選取的已保存設定")
+        self._btn_delete_preset.clicked.connect(self._on_delete_preset_clicked)
+        load_row.addWidget(self._btn_delete_preset)
+        preset_layout.addLayout(load_row)
+
+        presets_dir = get_presets_dir(self._config_dir)
+        self._lbl_preset_dir_hint = QLabel(f"系統固定保存目錄：{presets_dir}")
+        self._lbl_preset_dir_hint.setObjectName("hintLabel")
+        self._lbl_preset_dir_hint.setWordWrap(True)
+        self._lbl_preset_dir_hint.setToolTip(str(presets_dir))
+        preset_layout.addWidget(self._lbl_preset_dir_hint)
+        layout.addWidget(preset_group)
+
         # Export / Import Config Group
         cfg_group = QGroupBox("設定檔匯出／匯入")
         cfg_layout = QVBoxLayout(cfg_group)
@@ -1118,7 +1171,8 @@ class MainWindow(QMainWindow):
         layout.addWidget(cfg_group)
 
         layout.addStretch(1)
-        return tab
+        scroll.setWidget(tab)
+        return scroll
 
     def _build_debug_tab(self) -> QWidget:
         tab = QWidget()
@@ -1334,8 +1388,123 @@ class MainWindow(QMainWindow):
             self._spin_auto_save_max_count.setValue(arc.max_count)
             self._spin_auto_save_max_mb.setValue(arc.max_mb)
             self._refresh_capture_archive_ui()
+            self.refresh_preset_list()
         finally:
             self._updating_ui = False
+
+    def refresh_preset_list(self, select_name: str | None = None) -> list[str]:
+        """Reload the named preset dropdown from the system presets directory."""
+        prev_selected = (
+            select_name
+            if select_name is not None
+            else self._combo_presets.currentData()
+        )
+        names = list_named_presets(self._config_dir)
+        self._combo_presets.blockSignals(True)
+        try:
+            self._combo_presets.clear()
+            if not names:
+                self._combo_presets.addItem("（尚無已保存設定）", "")
+                self._combo_presets.setEnabled(False)
+                self._btn_load_preset.setEnabled(False)
+                self._btn_delete_preset.setEnabled(False)
+            else:
+                for preset_name in names:
+                    self._combo_presets.addItem(preset_name, preset_name)
+                self._combo_presets.setEnabled(True)
+                self._btn_load_preset.setEnabled(True)
+                self._btn_delete_preset.setEnabled(True)
+                if prev_selected:
+                    idx = self._combo_presets.findData(prev_selected)
+                    if idx >= 0:
+                        self._combo_presets.setCurrentIndex(idx)
+        finally:
+            self._combo_presets.blockSignals(False)
+        return names
+
+    def save_preset(self, name: str) -> Path:
+        """Save current configuration as a named preset inside the system directory."""
+        clean = validate_preset_name(name)
+        saved = save_named_preset(clean, self._config, config_dir=self._config_dir)
+        self.refresh_preset_list(select_name=clean)
+        self.statusBar().showMessage(f"已保存設定「{clean}」")
+        return saved
+
+    def load_preset(self, name: str) -> None:
+        """Load a named preset from the system directory and apply it immediately."""
+        clean = validate_preset_name(name)
+        loaded = load_named_preset(clean, config_dir=self._config_dir)
+        self._config = loaded
+        self._load_config_into_ui()
+        self.refresh_preset_list(select_name=clean)
+        self._apply_hotkeys(show_status=False)
+        self._refresh_filtered_preview()
+        self._persist_config_now()
+        self.statusBar().showMessage(f"已載入設定「{clean}」")
+
+    def delete_preset(self, name: str) -> bool:
+        """Delete a named preset from the system directory and refresh the dropdown."""
+        clean = validate_preset_name(name)
+        removed = delete_named_preset(clean, config_dir=self._config_dir)
+        self.refresh_preset_list()
+        if removed:
+            self.statusBar().showMessage(f"已刪除設定「{clean}」")
+        return removed
+
+    def _on_save_preset_clicked(self) -> None:
+        raw_name = self._edit_preset_name.text()
+        try:
+            clean = validate_preset_name(raw_name)
+        except ValueError as exc:
+            QMessageBox.warning(self, "設定名稱無效", str(exc))
+            self._edit_preset_name.setFocus()
+            return
+
+        existing = list_named_presets(self._config_dir)
+        if any(item.casefold() == clean.casefold() for item in existing):
+            reply = QMessageBox.question(
+                self,
+                "覆蓋已保存設定",
+                f"設定「{clean}」已存在，確定要覆蓋嗎？",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                return
+
+        try:
+            self.save_preset(clean)
+        except Exception as exc:
+            QMessageBox.warning(self, "保存設定失敗", str(exc))
+            return
+        self._edit_preset_name.setText(clean)
+
+    def _on_load_preset_clicked(self) -> None:
+        name = str(self._combo_presets.currentData() or "").strip()
+        if not name:
+            return
+        try:
+            self.load_preset(name)
+        except Exception as exc:
+            QMessageBox.warning(self, "載入設定失敗", str(exc))
+
+    def _on_delete_preset_clicked(self) -> None:
+        name = str(self._combo_presets.currentData() or "").strip()
+        if not name:
+            return
+        reply = QMessageBox.question(
+            self,
+            "刪除已保存設定",
+            f"確定要刪除設定「{name}」嗎？",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            self.delete_preset(name)
+        except Exception as exc:
+            QMessageBox.warning(self, "刪除設定失敗", str(exc))
 
     def export_config_to_path(self, dest_path: Path) -> Path:
         """Export the current configuration to a user-specified JSON path."""

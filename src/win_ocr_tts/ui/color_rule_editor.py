@@ -5,7 +5,7 @@ from __future__ import annotations
 from contextlib import AbstractContextManager, nullcontext
 from typing import Callable
 
-from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QObject, Qt, QTimer, Signal
 from PySide6.QtGui import QCloseEvent, QColor, QKeyEvent, QPixmap
 from PySide6.QtWidgets import (
     QColorDialog,
@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QPushButton,
+    QSizePolicy,
     QStackedWidget,
     QVBoxLayout,
     QWidget,
@@ -41,6 +42,8 @@ class ColorRuleEditorWindow(QDialog):
 
     MINI_PREVIEW_W = 368
     MINI_PREVIEW_H = 207
+    PREVIEW_SRC_W = 960
+    PREVIEW_SRC_H = 540
 
     rule_changed = Signal(str, bool)
     rule_scrub_finished = Signal(str)
@@ -60,13 +63,14 @@ class ColorRuleEditorWindow(QDialog):
         self._is_scrubbing = False
         self._show_before = False
         self._precomputed: PrecomputedImageArrays | None = (
-            load_color_filter_test_preview(self.MINI_PREVIEW_W, self.MINI_PREVIEW_H)
+            load_color_filter_test_preview(self.PREVIEW_SRC_W, self.PREVIEW_SRC_H)
         )
         self._before_pixmap: QPixmap | None = (
             pil_to_qpixmap(self._precomputed.pil_image)
             if self._precomputed is not None
             else None
         )
+        self._current_pixmap: QPixmap | None = None
 
         self._mini_preview_timer = QTimer(self)
         self._mini_preview_timer.setSingleShot(True)
@@ -171,14 +175,16 @@ class ColorRuleEditorWindow(QDialog):
 
         self._lbl_mini_preview = QLabel()
         self._lbl_mini_preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._lbl_mini_preview.setFixedSize(self.MINI_PREVIEW_W, self.MINI_PREVIEW_H)
+        self._lbl_mini_preview.setMinimumSize(self.MINI_PREVIEW_W, self.MINI_PREVIEW_H)
+        self._lbl_mini_preview.setSizePolicy(
+            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored
+        )
         self._lbl_mini_preview.setStyleSheet(
             "border: 1px solid #334155; border-radius: 4px; background-color: #0b1220;"
         )
-        pv_layout.addWidget(
-            self._lbl_mini_preview, alignment=Qt.AlignmentFlag.AlignCenter
-        )
-        root.addWidget(preview_card)
+        self._lbl_mini_preview.installEventFilter(self)
+        pv_layout.addWidget(self._lbl_mini_preview, stretch=1)
+        root.addWidget(preview_card, stretch=1)
 
         # 3. Per-Color Mode Switcher (RGB vs HSV)
         mode_row = QHBoxLayout()
@@ -475,26 +481,35 @@ class ColorRuleEditorWindow(QDialog):
         else:
             self._lbl_hsv_hue_hint.setText(f"環狀比對 H ± {hue_tol}°（180° = 不限色相）")
 
+    def _update_preview_pixmap_scale(self) -> None:
+        if self._current_pixmap is None or self._current_pixmap.isNull():
+            return
+        rect = self._lbl_mini_preview.contentsRect()
+        target_w = max(1, rect.width() - 2)
+        target_h = max(1, rect.height() - 2)
+        scaled = self._current_pixmap.scaled(
+            target_w,
+            target_h,
+            Qt.AspectRatioMode.KeepAspectRatio,
+            Qt.TransformationMode.SmoothTransformation,
+        )
+        self._lbl_mini_preview.setPixmap(scaled)
+
     def _refresh_mini_preview(self) -> None:
         if self._precomputed is None:
+            self._current_pixmap = None
             self._lbl_mini_preview.setText("找不到測試圖 color_filter_test.webp")
             return
         if self._show_before:
-            pixmap = self._before_pixmap
+            self._current_pixmap = self._before_pixmap
             self._lbl_preview_title.setText("測試圖預覽（BEFORE 原圖）")
         else:
             filtered = apply_rule_to_precomputed(self._precomputed, self._rule)
-            pixmap = pil_to_qpixmap(filtered)
+            self._current_pixmap = pil_to_qpixmap(filtered)
             self._lbl_preview_title.setText(
                 f"測試圖預覽（AFTER · {self._rule.mode.upper()} 單色結果）"
             )
-        if pixmap is not None:
-            scaled = pixmap.scaled(
-                self._lbl_mini_preview.size(),
-                Qt.AspectRatioMode.KeepAspectRatio,
-                Qt.TransformationMode.SmoothTransformation,
-            )
-            self._lbl_mini_preview.setPixmap(scaled)
+        self._update_preview_pixmap_scale()
 
     def _on_toggle_before_after(self, checked: bool) -> None:
         self._show_before = checked
@@ -649,6 +664,11 @@ class ColorRuleEditorWindow(QDialog):
             self._rule.reset_rgb_defaults()
         self.sync_from_rule(self._rule)
         self.rule_changed.emit(self._rule.id, False)
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        if watched is self._lbl_mini_preview and event.type() == QEvent.Type.Resize:
+            self._update_preview_pixmap_scale()
+        return super().eventFilter(watched, event)
 
     def keyPressEvent(self, event: QKeyEvent) -> None:
         if event.key() == Qt.Key.Key_Alt and not event.isAutoRepeat():

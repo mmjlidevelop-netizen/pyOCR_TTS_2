@@ -16,12 +16,18 @@ from win_ocr_tts.config import (
     HotkeySettings,
     ImageFilterSettings,
     TtsSettings,
+    delete_named_preset,
     format_rgb_hex,
+    get_presets_dir,
+    list_named_presets,
     load_config,
     load_config_strict,
+    load_named_preset,
     parse_hex_rgb,
     rgb_to_hsv_int,
     save_config,
+    save_named_preset,
+    validate_preset_name,
 )
 
 
@@ -269,3 +275,34 @@ def test_capture_archive_settings_defaults_clamping_and_roundtrip(tmp_path: Path
     cfg_path = tmp_path / "cfg.json"
     save_config(clamped, cfg_path)
     assert load_config(cfg_path) == clamped
+
+
+def test_named_presets_crud_and_name_validation(tmp_path: Path) -> None:
+    assert list_named_presets(tmp_path) == []
+
+    # Invalid names must be rejected
+    for bad in ("", "   ", "../evil", "a/b", "a\\b", "foo:bar", "CON", "end."):
+        with pytest.raises(ValueError):
+            validate_preset_name(bad)
+
+    cfg_a = AppConfig(
+        ocr_language="ja-JP",
+        preview_layout="horizontal",
+        default_region=CaptureRegion(10, 20, 300, 100),
+    )
+    cfg_b = AppConfig(ocr_language="zh-Hant-TW", preview_layout="raw_only")
+
+    saved_a = save_named_preset("  遊戲A 字幕  ", cfg_a, config_dir=tmp_path)
+    saved_b = save_named_preset("動畫設定", cfg_b, config_dir=tmp_path)
+
+    assert saved_a.parent == get_presets_dir(tmp_path)
+    assert saved_a.name == "遊戲A 字幕.json"
+    assert saved_b.name == "動畫設定.json"
+    assert list_named_presets(tmp_path) == ["動畫設定", "遊戲A 字幕"]
+
+    loaded_a = load_named_preset("遊戲A 字幕", config_dir=tmp_path)
+    assert loaded_a == cfg_a
+
+    assert delete_named_preset("遊戲A 字幕", config_dir=tmp_path) is True
+    assert delete_named_preset("遊戲A 字幕", config_dir=tmp_path) is False
+    assert list_named_presets(tmp_path) == ["動畫設定"]

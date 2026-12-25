@@ -616,6 +616,88 @@ def save_config(config: AppConfig, path: Path | None = None) -> Path:
     return cfg_path
 
 
+_PRESET_FORBIDDEN_CHARS = set('<>:"/\\|?*')
+_WINDOWS_RESERVED_NAMES = {
+    "CON",
+    "PRN",
+    "AUX",
+    "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+}
+
+
+def get_presets_dir(config_dir: Path | None = None) -> Path:
+    """Return the system-managed directory for named configuration presets."""
+    base = config_dir if config_dir is not None else get_default_config_path().parent
+    return base / "presets"
+
+
+def validate_preset_name(name: str) -> str:
+    """Validate and normalize a user-entered preset name for safe cross-platform storage."""
+    cleaned = (name or "").strip()
+    if not cleaned:
+        raise ValueError("請輸入設定名稱。")
+    if len(cleaned) > 64:
+        raise ValueError("設定名稱不可超過 64 個字元。")
+    if cleaned in {".", ".."} or cleaned.endswith("."):
+        raise ValueError("設定名稱不可為 '.'、'..' 或以 '.' 結尾。")
+    if any(ord(ch) < 32 or ch in _PRESET_FORBIDDEN_CHARS for ch in cleaned):
+        raise ValueError('設定名稱不可包含 / \\ : * ? " < > | 或控制字元。')
+    if cleaned.upper() in _WINDOWS_RESERVED_NAMES:
+        raise ValueError(f"設定名稱不可使用系統保留字：{cleaned}")
+    return cleaned
+
+
+def get_preset_path(name: str, config_dir: Path | None = None) -> Path:
+    """Return the validated JSON file path for a named preset inside the system presets folder."""
+    clean = validate_preset_name(name)
+    presets_dir = get_presets_dir(config_dir)
+    target = presets_dir / f"{clean}.json"
+    if target.resolve().parent != presets_dir.resolve():
+        raise ValueError("無效的設定名稱路徑。")
+    return target
+
+
+def list_named_presets(config_dir: Path | None = None) -> list[str]:
+    """Return sorted names of all saved presets in the system presets directory."""
+    presets_dir = get_presets_dir(config_dir)
+    if not presets_dir.is_dir():
+        return []
+    names = [
+        entry.stem
+        for entry in presets_dir.iterdir()
+        if entry.is_file() and entry.suffix.lower() == ".json" and entry.stem
+    ]
+    names.sort(key=lambda s: s.casefold())
+    return names
+
+
+def save_named_preset(
+    name: str,
+    config: AppConfig,
+    config_dir: Path | None = None,
+) -> Path:
+    """Save ``config`` as a named preset inside the system presets directory."""
+    target = get_preset_path(name, config_dir=config_dir)
+    return save_config(config, target)
+
+
+def load_named_preset(name: str, config_dir: Path | None = None) -> AppConfig:
+    """Load a named preset strictly from the system presets directory."""
+    target = get_preset_path(name, config_dir=config_dir)
+    return load_config_strict(target)
+
+
+def delete_named_preset(name: str, config_dir: Path | None = None) -> bool:
+    """Delete a named preset from the system presets directory. Returns True if removed."""
+    target = get_preset_path(name, config_dir=config_dir)
+    if not target.is_file():
+        return False
+    target.unlink()
+    return True
+
+
 def _clamp_int(value: Any, low: int, high: int) -> int:
     try:
         parsed = int(value)

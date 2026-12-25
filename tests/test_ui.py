@@ -697,3 +697,105 @@ def test_dialogs_temporarily_suspend_global_hotkeys(
         win.close()
         hotkey_mgr.cleanup()
         worker.shutdown()
+
+
+def test_color_rule_editor_preview_scales_when_resized(qapp: QApplication) -> None:
+    from win_ocr_tts.config import ColorFilterRule
+    from win_ocr_tts.ui.color_rule_editor import ColorRuleEditorWindow
+
+    dlg = ColorRuleEditorWindow(ColorFilterRule.from_rgb((255, 200, 30), mode="hsv"))
+    try:
+        dlg.show()
+        qapp.processEvents()
+        initial_pm = dlg._lbl_mini_preview.pixmap().size()
+        assert initial_pm.width() > 350
+
+        dlg.resize(960, 760)
+        qapp.processEvents()
+        enlarged_pm = dlg._lbl_mini_preview.pixmap().size()
+        assert enlarged_pm.width() > initial_pm.width() + 250
+        assert enlarged_pm.height() > initial_pm.height() + 150
+
+        dlg.resize(480, 515)
+        qapp.processEvents()
+        shrunk_pm = dlg._lbl_mini_preview.pixmap().size()
+        assert shrunk_pm == initial_pm
+    finally:
+        dlg.close()
+
+
+def test_named_presets_ui_save_load_and_delete(
+    qapp: QApplication, tmp_path: Path
+) -> None:
+    from win_ocr_tts.config import ColorFilterRule, get_presets_dir
+
+    worker = WinRTWorker(
+        ocr_modules=_make_mock_ocr_modules(["預設集測試"]),
+        tts_modules=_make_mock_tts_modules({}),
+    )
+    worker.start()
+
+    cfg_dir = tmp_path / "appcfg"
+    cfg_path = cfg_dir / "config.json"
+    cfg = AppConfig()
+    hotkey_mgr = GlobalHotkeyManager(qapp)
+    tray = TrayController(create_app_icon(), qapp)
+    win = MainWindow(
+        config=cfg,
+        worker=worker,
+        hotkey_manager=hotkey_mgr,
+        tray=tray,
+        config_path=cfg_path,
+    )
+
+    try:
+        # Initially no saved presets: dropdown & load/delete disabled
+        assert not win._combo_presets.isEnabled()
+        assert not win._btn_load_preset.isEnabled()
+        assert not win._btn_delete_preset.isEnabled()
+
+        # Modify config and save as named preset "遊戲A"
+        win._config.preview_layout = "horizontal"
+        win._config.image_filter.color_rules = [
+            ColorFilterRule.from_rgb((255, 220, 40), mode="hsv")
+        ]
+        saved_path = win.save_preset("遊戲A")
+        assert saved_path.parent == get_presets_dir(cfg_dir)
+        assert saved_path.is_file()
+        assert win._combo_presets.isEnabled()
+        assert win._btn_load_preset.isEnabled()
+        assert win._btn_delete_preset.isEnabled()
+        assert win._combo_presets.currentData() == "遊戲A"
+
+        # Change active config and save second preset "閱讀模式"
+        win._config.preview_layout = "raw_only"
+        win._config.image_filter.color_rules = [
+            ColorFilterRule.from_rgb((0, 0, 0), mode="rgb")
+        ]
+        win.save_preset("閱讀模式")
+        items = [
+            win._combo_presets.itemData(i)
+            for i in range(win._combo_presets.count())
+        ]
+        assert set(items) == {"遊戲A", "閱讀模式"}
+
+        # Select "遊戲A" in dropdown and load via click handler
+        win._combo_presets.setCurrentIndex(win._combo_presets.findData("遊戲A"))
+        win._on_load_preset_clicked()
+        assert win._config.preview_layout == "horizontal"
+        assert len(win._config.image_filter.color_rules) == 1
+        assert win._config.image_filter.color_rules[0].rgb == (255, 220, 40)
+        assert win._config.image_filter.color_rules[0].mode == "hsv"
+        assert load_config(cfg_path).preview_layout == "horizontal"
+
+        # Delete both presets -> returns cleanly to empty disabled state
+        assert win.delete_preset("遊戲A") is True
+        assert win.delete_preset("閱讀模式") is True
+        assert not win._combo_presets.isEnabled()
+        assert not win._btn_load_preset.isEnabled()
+        assert not win._btn_delete_preset.isEnabled()
+    finally:
+        win._force_quit = True
+        win.close()
+        hotkey_mgr.cleanup()
+        worker.shutdown()
