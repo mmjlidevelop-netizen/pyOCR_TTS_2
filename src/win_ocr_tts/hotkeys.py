@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import ctypes
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 
 from PySide6.QtCore import QAbstractNativeEventFilter, QCoreApplication, QObject, Signal
 
@@ -145,6 +146,7 @@ class GlobalHotkeyManager(QObject):
         self._id_to_action: dict[int, str] = {}
         self._last_bindings: dict[str, str] = {}
         self._paused = False
+        self._suspend_count = 0
         self._next_id = 1001
         self._filter = _WinHotkeyEventFilter(self._handle_hotkey_id)
         app = QCoreApplication.instance()
@@ -155,12 +157,32 @@ class GlobalHotkeyManager(QObject):
     def is_paused(self) -> bool:
         return self._paused
 
+    @property
+    def is_suspended(self) -> bool:
+        return self._suspend_count > 0
+
     def _handle_hotkey_id(self, hotkey_id: int) -> None:
-        if self._paused:
+        if self._paused or self._suspend_count > 0:
             return
         action = self._id_to_action.get(hotkey_id)
         if action:
             self.triggered.emit(action)
+
+    @contextmanager
+    def suspend_temporarily(self) -> Iterator[None]:
+        """Temporarily unregister global hotkeys while modal dialogs/inputs are active.
+
+        Supports nesting and preserves any explicit user-triggered pause state.
+        """
+        self._suspend_count += 1
+        if self._suspend_count == 1 and not self._paused:
+            self.unregister_all()
+        try:
+            yield
+        finally:
+            self._suspend_count = max(0, self._suspend_count - 1)
+            if self._suspend_count == 0 and not self._paused:
+                self.register_all(self._last_bindings)
 
     def pause(self) -> None:
         """Temporarily disable and unregister all global hotkeys."""
@@ -209,7 +231,7 @@ class GlobalHotkeyManager(QObject):
                 results[action] = f"快捷鍵與 '{seen_combos[combo]}' 重複"
                 continue
 
-            if self._paused:
+            if self._paused or self._suspend_count > 0:
                 seen_combos[combo] = action
                 results[action] = None
                 continue

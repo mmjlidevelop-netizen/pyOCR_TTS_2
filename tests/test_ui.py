@@ -643,3 +643,57 @@ def test_debug_tab_manual_and_auto_capture_archive(
         win.close()
         hotkey_mgr.cleanup()
         worker.shutdown()
+
+
+def test_dialogs_temporarily_suspend_global_hotkeys(
+    qapp: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from PySide6.QtWidgets import QFileDialog
+
+    worker = WinRTWorker(
+        ocr_modules=_make_mock_ocr_modules(["測試"]),
+        tts_modules=_make_mock_tts_modules({}),
+    )
+    worker.start()
+
+    cfg = AppConfig()
+    hotkey_mgr = GlobalHotkeyManager(qapp)
+    tray = TrayController(create_app_icon(), qapp)
+    win = MainWindow(
+        config=cfg,
+        worker=worker,
+        hotkey_manager=hotkey_mgr,
+        tray=tray,
+        config_path=tmp_path / "config.json",
+    )
+
+    try:
+        observed_export: list[bool] = []
+        observed_save_pair: list[bool] = []
+
+        def fake_save_file(*_args, **_kwargs) -> tuple[str, str]:
+            observed_export.append(win._hotkey_manager.is_suspended)
+            return ("", "")
+
+        def fake_existing_dir(*_args, **_kwargs) -> str:
+            observed_save_pair.append(win._hotkey_manager.is_suspended)
+            return ""
+
+        monkeypatch.setattr(QFileDialog, "getSaveFileName", staticmethod(fake_save_file))
+        monkeypatch.setattr(
+            QFileDialog, "getExistingDirectory", staticmethod(fake_existing_dir)
+        )
+
+        assert not win._hotkey_manager.is_suspended
+        win.export_config_dialog()
+        assert observed_export == [True]
+        assert not win._hotkey_manager.is_suspended
+
+        win._save_capture_pair_dialog()
+        assert observed_save_pair == [True]
+        assert not win._hotkey_manager.is_suspended
+    finally:
+        win._force_quit = True
+        win.close()
+        hotkey_mgr.cleanup()
+        worker.shutdown()

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import AbstractContextManager, nullcontext
 from typing import Callable
 
 from PySide6.QtCore import Qt, QTimer, Signal
@@ -50,9 +51,11 @@ class ColorRuleEditorWindow(QDialog):
         self,
         rule: ColorFilterRule,
         parent: QWidget | None = None,
+        hotkey_suspender: Callable[[], AbstractContextManager[None]] | None = None,
     ) -> None:
         super().__init__(parent, Qt.WindowType.Window)
         self._rule = rule
+        self._hotkey_suspender = hotkey_suspender
         self._updating_ui = False
         self._is_scrubbing = False
         self._show_before = False
@@ -500,7 +503,13 @@ class ColorRuleEditorWindow(QDialog):
 
     def _pick_color_dialog(self) -> None:
         r, g, b = self._rule.rgb
-        chosen = QColorDialog.getColor(QColor(r, g, b), self, "選擇目標文字顏色")
+        cm = (
+            self._hotkey_suspender()
+            if self._hotkey_suspender is not None
+            else nullcontext()
+        )
+        with cm:
+            chosen = QColorDialog.getColor(QColor(r, g, b), self, "選擇目標文字顏色")
         if chosen.isValid():
             self._apply_new_rgb((chosen.red(), chosen.green(), chosen.blue()))
 

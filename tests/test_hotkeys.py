@@ -77,3 +77,65 @@ def test_hotkey_manager_pause_and_resume() -> None:
         assert fired == ["capture_region", "capture_region"]
     finally:
         mgr.cleanup()
+
+
+def test_hotkey_manager_suspend_temporarily_nesting_and_preserves_pause(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import ctypes
+    from types import SimpleNamespace
+
+    app = QApplication.instance() or QApplication([])
+    reg_calls: list[tuple[int, int, int]] = []
+    unreg_calls: list[int] = []
+
+    fake_user32 = SimpleNamespace(
+        RegisterHotKey=lambda _hwnd, hid, mod, vk: (reg_calls.append((hid, mod, vk)) or True),
+        UnregisterHotKey=lambda _hwnd, hid: (unreg_calls.append(hid) or True),
+    )
+    if hasattr(ctypes, "windll"):
+        monkeypatch.setattr(ctypes.windll, "user32", fake_user32)
+
+    mgr = GlobalHotkeyManager(app)
+    fired: list[str] = []
+    mgr.triggered.connect(fired.append)
+
+    try:
+        res = mgr.register_all({"capture_region": "Ctrl+Alt+Shift+F19"})
+        assert res["capture_region"] is None
+        assert len(mgr._id_to_action) == 1
+        assert not mgr.is_suspended
+
+        # Nested suspend unregisters once and restores only when outermost exits
+        with mgr.suspend_temporarily():
+            assert mgr.is_suspended
+            assert not mgr.is_paused
+            assert len(mgr._id_to_action) == 0
+            with mgr.suspend_temporarily():
+                assert mgr.is_suspended
+                assert len(mgr._id_to_action) == 0
+            assert mgr.is_suspended
+            assert len(mgr._id_to_action) == 0
+
+        assert not mgr.is_suspended
+        assert len(mgr._id_to_action) == 1
+
+        # Exception inside suspend still restores hotkeys
+        with pytest.raises(RuntimeError):
+            with mgr.suspend_temporarily():
+                assert mgr.is_suspended
+                raise RuntimeError("boom")
+        assert not mgr.is_suspended
+        assert len(mgr._id_to_action) == 1
+
+        # Explicit user pause must NOT be undone when suspend exits
+        mgr.pause()
+        assert mgr.is_paused
+        with mgr.suspend_temporarily():
+            assert mgr.is_suspended
+            assert len(mgr._id_to_action) == 0
+        assert not mgr.is_suspended
+        assert mgr.is_paused
+        assert len(mgr._id_to_action) == 0
+    finally:
+        mgr.cleanup()

@@ -1351,12 +1351,13 @@ class MainWindow(QMainWindow):
         self._persist_config_now()
 
     def export_config_dialog(self) -> None:
-        path, _ = QFileDialog.getSaveFileName(
-            self,
-            "匯出目前設定檔",
-            "win-ocr-tts-config.json",
-            "JSON 設定檔 (*.json)",
-        )
+        with self._hotkey_manager.suspend_temporarily():
+            path, _ = QFileDialog.getSaveFileName(
+                self,
+                "匯出目前設定檔",
+                "win-ocr-tts-config.json",
+                "JSON 設定檔 (*.json)",
+            )
         if not path:
             return
         try:
@@ -1367,12 +1368,13 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(f"已匯出設定檔至：{saved}")
 
     def import_config_dialog(self) -> None:
-        path, _ = QFileDialog.getOpenFileName(
-            self,
-            "匯入設定檔",
-            "",
-            "JSON 設定檔 (*.json)",
-        )
+        with self._hotkey_manager.suspend_temporarily():
+            path, _ = QFileDialog.getOpenFileName(
+                self,
+                "匯入設定檔",
+                "",
+                "JSON 設定檔 (*.json)",
+            )
         if not path:
             return
         try:
@@ -1814,7 +1816,11 @@ class MainWindow(QMainWindow):
             existing.activateWindow()
             return existing
 
-        editor = ColorRuleEditorWindow(rule, parent=self)
+        editor = ColorRuleEditorWindow(
+            rule,
+            parent=self,
+            hotkey_suspender=self._hotkey_manager.suspend_temporarily,
+        )
         editor.rule_changed.connect(self._on_editor_rule_changed)
         editor.rule_scrub_finished.connect(self._on_editor_scrub_finished)
         editor.eyedropper_requested.connect(self._start_eyedropper_replace_rule)
@@ -1958,7 +1964,10 @@ class MainWindow(QMainWindow):
         return True
 
     def _add_color_via_dialog(self) -> None:
-        chosen = QColorDialog.getColor(QColor(255, 255, 255), self, "新增目標文字顏色")
+        with self._hotkey_manager.suspend_temporarily():
+            chosen = QColorDialog.getColor(
+                QColor(255, 255, 255), self, "新增目標文字顏色"
+            )
         if chosen.isValid():
             rule = self.add_target_color(chosen.red(), chosen.green(), chosen.blue())
             self.statusBar().showMessage(
@@ -2036,12 +2045,13 @@ class MainWindow(QMainWindow):
         self._preview_processed.set_pil_image(self._processed_image)
 
     def _load_test_image(self) -> None:
-        path, _ = QFileDialog.getOpenFileName(
-            self,
-            "選擇測試圖片",
-            "",
-            "圖片檔案 (*.png *.jpg *.jpeg *.bmp *.webp *.tif *.tiff)",
-        )
+        with self._hotkey_manager.suspend_temporarily():
+            path, _ = QFileDialog.getOpenFileName(
+                self,
+                "選擇測試圖片",
+                "",
+                "圖片檔案 (*.png *.jpg *.jpeg *.bmp *.webp *.tif *.tiff)",
+            )
         if not path:
             return
         try:
@@ -2362,7 +2372,8 @@ class MainWindow(QMainWindow):
 
     def _open_edge_voice_browser(self) -> None:
         dialog = self.create_edge_voice_browser()
-        dialog.exec()
+        with self._hotkey_manager.suspend_temporarily():
+            dialog.exec()
 
     def _on_edge_voices_updated(
         self, voices: list[EdgeVoiceEntry], select_voice_id: str | None
@@ -2478,9 +2489,10 @@ class MainWindow(QMainWindow):
     def _choose_auto_save_dir(self) -> None:
         current = self.get_auto_save_dir()
         start_dir = str(current if current.exists() else current.parent)
-        chosen = QFileDialog.getExistingDirectory(
-            self, "選擇自動保存資料夾", start_dir
-        )
+        with self._hotkey_manager.suspend_temporarily():
+            chosen = QFileDialog.getExistingDirectory(
+                self, "選擇自動保存資料夾", start_dir
+            )
         if not chosen:
             return
         self._config.capture_archive.save_dir = chosen
@@ -2567,9 +2579,10 @@ class MainWindow(QMainWindow):
         else:
             auto_dir = self.get_auto_save_dir()
             start_dir = str(auto_dir if auto_dir.is_dir() else auto_dir.parent)
-        chosen = QFileDialog.getExistingDirectory(
-            self, "選擇保存截圖（Before / After）的資料夾", start_dir
-        )
+        with self._hotkey_manager.suspend_temporarily():
+            chosen = QFileDialog.getExistingDirectory(
+                self, "選擇保存截圖（Before / After）的資料夾", start_dir
+            )
         if not chosen:
             return
         try:
@@ -2691,12 +2704,13 @@ class MainWindow(QMainWindow):
         if not text:
             self.statusBar().showMessage("目前沒有可匯出為 MP3 的文字")
             return
-        path, _ = QFileDialog.getSaveFileName(
-            self,
-            "儲存 MP3 語音檔",
-            "edge_tts.mp3",
-            "MP3 音訊檔 (*.mp3)",
-        )
+        with self._hotkey_manager.suspend_temporarily():
+            path, _ = QFileDialog.getSaveFileName(
+                self,
+                "儲存 MP3 語音檔",
+                "edge_tts.mp3",
+                "MP3 音訊檔 (*.mp3)",
+            )
         if not path:
             return
         self.save_text_to_mp3(text, Path(path))
